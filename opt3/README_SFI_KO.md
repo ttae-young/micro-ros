@@ -35,9 +35,11 @@ Set-Location C:/micro-ros/freertos_app_payload_sweep
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\4_run_sweep.ps1 -PayloadBytes 64
 ```
 
-`-PayloadBytes`를 빼면 8개 크기를 순서대로 측정합니다. `-Mode 3`을 추가하면 지정한 크기의 SFI만 실행합니다. 크기마다 세 모드가 모두 유효하면 `logs/`에 비교 CSV를 저장합니다. 배포 ELF는 모든 모드에서 SUB 4개, 전체 단어 검증, 직접 읽기 포함, 워밍업 10회와 측정 100회를 사용합니다. 가장 큰 메시지는 한 모드가 끝나는 데 수분이 걸릴 수 있습니다.
+`-PayloadBytes`를 빼면 8개 크기를 순서대로 측정합니다. `-Mode 3`을 추가하면 지정한 크기의 SFI만 실행합니다. 크기마다 세 모드가 모두 유효하면 `logs/`에 비교 CSV를 저장합니다. 실패한 실행은 RTT 로그로 남기고 다음 조건을 측정합니다. 배포 ELF는 모든 모드에서 SUB 4개, 전체 단어 검증, 직접 읽기 포함, 워밍업 10회와 측정 100회를 사용합니다. 가장 큰 메시지는 한 모드가 끝나는 데 수분이 걸릴 수 있습니다.
 
-UART는 보드와 배포 Agent 스크립트 모두 460800bps를 사용합니다. 예전 Agent가 켜져 있으면 종료한 뒤 이 ZIP의 `1_start_agent.ps1`을 실행하세요. micro-ROS custom transport MTU는 2048B이고 reliable TX/RX history는 4입니다. 4096B 메시지를 더 적은 XRCE 프레임으로 보내며 크기 8개에 같은 설정을 적용합니다. 기존 64B·96B도 새 조건으로 다시 측정하세요. `[PAYLOAD]`와 `[UART RX]`에서 전송 설정과 버린 UART 바이트 수를 확인할 수 있습니다. `tools/rebuild_transport_libraries.py`는 고정된 upstream 커밋으로 번들 라이브러리의 변경된 객체를 다시 빌드합니다.
+UART는 보드와 배포 Agent 스크립트 모두 460800bps를 사용합니다. 예전 Agent가 켜져 있으면 종료한 뒤 이 ZIP의 `1_start_agent.ps1`을 실행하세요. micro-ROS custom transport MTU는 2048B이고 reliable TX/RX history는 4입니다. 4096B 메시지를 더 적은 XRCE 프레임으로 보내고, 20KiB UART 링 버퍼에 네 구독자 분량을 수신할 공간을 둡니다. 크기 8개에 같은 설정을 적용하므로 기존 64B·96B도 새 조건으로 다시 측정하세요. `[PAYLOAD]`와 `[UART RX]`에서 전송 설정과 버린 UART 바이트 수를 확인할 수 있습니다. `tools/rebuild_transport_libraries.py`는 고정된 upstream 커밋으로 번들 라이브러리의 변경된 객체를 다시 빌드합니다.
+
+번들 XRCE Client는 신뢰성 스트림에서 heartbeat 예정 시각을 유지하고, 데이터 수신 확인은 순서가 진행될 때 보냅니다. 순서가 비면 Agent heartbeat에 응답해 재전송을 요청합니다.
 
 ## 유지한 기능
 

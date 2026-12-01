@@ -12,6 +12,8 @@ RMW_REF = "b5ad1740ecfc611496a6ba2f12c7540b85cbec8f"
 XRCE_REF = "83f129a80770a09aac9e823896ecbf6a0eddf0fc"
 PREFIX = "librmw_microxrcedds-"
 CUSTOM_TRANSPORT = "libmicroxrcedds_client-custom_transport.c.obj"
+OUTPUT_STREAM = "libmicroxrcedds_client-output_reliable_stream.c.obj"
+SESSION = "libmicroxrcedds_client-session.c.obj"
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "micro_ros_stm32cubemx_utils/microros_static_library_ide/libmicroros"
 
@@ -26,6 +28,52 @@ def extract_source(directory, repository, ref, source_zip):
     with zipfile.ZipFile(io.BytesIO(data)) as upstream:
         upstream.extractall(directory)
     return directory / f"{repository.rsplit('/', 1)[1]}-{ref}"
+
+
+def keep_heartbeat_deadline(source):
+    text = source.read_text()
+    # Receiving another frame before the deadline must not move it forward.
+    old = """            stream->next_heartbeat_tries = 1;
+        }
+        else if (current_timestamp >= stream->next_heartbeat_timestamp)
+        {
+            stream->next_heartbeat_tries++;
+            must_confirm = true;
+        }
+
+        stream->next_heartbeat_timestamp = current_timestamp + MIN_HEARTBEAT_TIME_INTERVAL;"""
+    new = """            stream->next_heartbeat_tries = 1;
+            stream->next_heartbeat_timestamp = current_timestamp + MIN_HEARTBEAT_TIME_INTERVAL;
+        }
+        else if (current_timestamp >= stream->next_heartbeat_timestamp)
+        {
+            stream->next_heartbeat_tries++;
+            stream->next_heartbeat_timestamp = current_timestamp + MIN_HEARTBEAT_TIME_INTERVAL;
+            must_confirm = true;
+        }"""
+    if text.count(old) != 1:
+        raise ValueError("Unexpected XRCE reliable heartbeat code in the pinned source")
+    source.write_text(text.replace(old, new))
+
+
+def acknowledge_receive_progress(source):
+    text = source.read_text()
+    start = text.index("            bool input_buffer_used;")
+    end = text.index("            break;", start)
+    block = text[start:end]
+    # Completed data advances last_handled. The heartbeat handler still
+    # answers gaps without sending the same NACK for every partial frame.
+    ack = "            write_submessage_acknack(session, stream_id);\n"
+    if block.count(ack) != 1:
+        raise ValueError("Unexpected XRCE receive acknowledgement code in the pinned source")
+    block = ("            uxrSeqNum prior = stream ? stream->last_handled : 0;\n" + block).replace(
+        ack,
+        "            if (stream && stream->last_handled != prior)\n"
+        "            {\n"
+        "                write_submessage_acknack(session, stream_id);\n"
+        "            }\n",
+    )
+    source.write_text(text[:start] + block + text[end:])
 
 
 def rebuild(toolchain, rmw_source_zip, xrce_source_zip):
@@ -43,7 +91,8 @@ def rebuild(toolchain, rmw_source_zip, xrce_source_zip):
 
     archive_members = subprocess.check_output([ar, "t", archive], text=True).splitlines()
     members = [member for member in archive_members if member.startswith(PREFIX)]
-    if not members or len(set(members)) != len(members) or archive_members.count(CUSTOM_TRANSPORT) != 1:
+    if not members or len(set(members)) != len(members) or any(
+            archive_members.count(member) != 1 for member in (CUSTOM_TRANSPORT, OUTPUT_STREAM, SESSION)):
         raise ValueError("Unexpected member layout in the bundled library")
 
     flags = [
@@ -64,17 +113,23 @@ def rebuild(toolchain, rmw_source_zip, xrce_source_zip):
             subprocess.run([gcc, *flags, "-I", LIB / "include", "-I", sources,
                             "-c", source, "-o", obj], check=True)
             objects.append(obj)
-        custom_sources = xrce / "src/c"
-        custom_transport = next(custom_sources.rglob("custom_transport.c"))
-        obj = build / CUSTOM_TRANSPORT
-        subprocess.run([gcc, *flags, "-I", LIB / "include", "-I", custom_sources,
-                        "-c", custom_transport, "-o", obj], check=True)
-        objects.append(obj)
+        client_sources = xrce / "src/c"
+        custom_transport = client_sources / "profile/transport/custom/custom_transport.c"
+        output_stream = client_sources / "core/session/stream/output_reliable_stream.c"
+        session = client_sources / "core/session/session.c"
+        keep_heartbeat_deadline(output_stream)
+        acknowledge_receive_progress(session)
+        client_members = ((CUSTOM_TRANSPORT, custom_transport), (OUTPUT_STREAM, output_stream), (SESSION, session))
+        for member, source in client_members:
+            obj = build / member
+            subprocess.run([gcc, *flags, "-I", LIB / "include", "-I", client_sources,
+                            "-c", source, "-o", obj], check=True)
+            objects.append(obj)
         replacement = build / archive.name
         replacement.write_bytes(archive.read_bytes())
         subprocess.run([ar, "rcs", replacement, *objects], check=True)
         archive.write_bytes(replacement.read_bytes())
-    print(f"Rebuilt {len(members)} RMW members at {RMW_REF} and custom transport at {XRCE_REF}")
+    print(f"Rebuilt {len(members)} RMW members at {RMW_REF} and {len(client_members)} XRCE members at {XRCE_REF}")
 
 
 if __name__ == "__main__":

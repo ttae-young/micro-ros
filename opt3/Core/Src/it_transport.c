@@ -13,15 +13,30 @@
 #ifdef RMW_UXRCE_TRANSPORT_CUSTOM
 
 // --- micro-ROS Transports ---
-#define UART_IT_BUFFER_SIZE 8192
+/* A publish can wait for an ACK while the Agent sends all four subscriptions. */
+#define UART_RX_SRAM2_BYTES (12U * 1024U)
+#define UART_RX_SRAM1_BYTES (8U * 1024U)
+#define UART_IT_BUFFER_SIZE (UART_RX_SRAM2_BYTES + UART_RX_SRAM1_BYTES)
 
-static uint8_t it_buffer[UART_IT_BUFFER_SIZE] __attribute__((section(".uart_rx_pool")));
+static uint8_t rx_sram2[UART_RX_SRAM2_BYTES] __attribute__((section(".uart_rx_pool")));
+static uint8_t rx_sram1[UART_RX_SRAM1_BYTES];
 static volatile uint32_t rx_dropped;
+static volatile uint32_t rx_errors;
 
 uint32_t bench_uart_dropped_bytes(void) { return rx_dropped; }
+uint32_t bench_uart_rx_errors(void) { return rx_errors; }
 static uint8_t it_data;
 static volatile size_t it_head = 0, it_tail = 0;
 
+static inline uint8_t *rx_byte(size_t index)
+{
+    return index < UART_RX_SRAM2_BYTES ? &rx_sram2[index] : &rx_sram1[index - UART_RX_SRAM2_BYTES];
+}
+
+static inline size_t rx_next(size_t index)
+{
+    return index + 1U == UART_IT_BUFFER_SIZE ? 0U : index + 1U;
+}
 
 bool cubemx_transport_open(struct uxrCustomTransport * transport){
     UART_HandleTypeDef * uart = (UART_HandleTypeDef*) transport->args;
@@ -54,8 +69,9 @@ size_t cubemx_transport_write(struct uxrCustomTransport* transport, const uint8_
 size_t cubemx_transport_read(struct uxrCustomTransport* transport, uint8_t* buf, size_t len, int timeout, uint8_t* err){
     size_t wrote = 0;
     while ((it_head != it_tail) && (wrote < len)){
-        buf[wrote] = it_buffer[it_head];
-        it_head = (it_head + 1) % UART_IT_BUFFER_SIZE;
+        size_t head = it_head;
+        buf[wrote] = *rx_byte(head);
+        it_head = rx_next(head);
         wrote++;
     }
 
@@ -65,16 +81,25 @@ size_t cubemx_transport_read(struct uxrCustomTransport* transport, uint8_t* buf,
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     size_t tail = it_tail;
-    size_t next = (tail + 1U) % UART_IT_BUFFER_SIZE;
+    size_t next = rx_next(tail);
     /* Keep both indices in range and reserve one slot to distinguish full from empty. */
     if (next != it_head) {
-        it_buffer[tail] = it_data;
+        *rx_byte(tail) = it_data;
         it_tail = next;
     } else {
         ++rx_dropped;
     }
 
     HAL_UART_Receive_IT(huart, &it_data, 1);
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    ++rx_errors;
+    /* HAL stops interrupt reception on overrun. Rearm for XRCE retries. */
+    if (huart->RxState == HAL_UART_STATE_READY) {
+        HAL_UART_Receive_IT(huart, &it_data, 1);
+    }
 }
 
 #endif //RMW_UXRCE_TRANSPORT_CUSTOM

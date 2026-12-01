@@ -32,7 +32,7 @@ extern int clock_gettime(int clock_id, struct timespec *tp);
 
 
 #define WORKER_STACK_WORDS 1024U
-#define MICROROS_STACK_WORDS 4096U
+#define MICROROS_STACK_WORDS 3072U
 typedef struct { uint64_t sum; uint32_t n, min, max; } statistics_t;
 extern UART_HandleTypeDef hlpuart1;
 bool cubemx_transport_open(struct uxrCustomTransport *);
@@ -47,6 +47,7 @@ void *microros_zero_allocate(size_t, size_t, void *);
 _Static_assert(BENCH_OBJECT_BYTES == LOWFAT_BENCH_SLOT_BYTES, "LowFat class must match app region");
 _Static_assert(BENCH_SUBSCRIBERS + 1U <= LOWFAT_BENCH_SLOT_COUNT, "one slot per app task");
 uint32_t bench_uart_dropped_bytes(void);
+uint32_t bench_uart_rx_errors(void);
 static statistics_t g_bounds_stats, g_iteration_stats;
 static uint32_t g_init_cycles, g_ros_alloc_calls;
 static void create_workers(void);
@@ -102,6 +103,8 @@ static bool g_received;
 static void fatal(const char *stage, int32_t code)
 {
     bench_allocator_stats_t a = bench_allocator_stats();
+    SEGGER_RTT_printf(0,"[UART RX] dropped_bytes=%lu hardware_errors=%lu\n",
+        (unsigned long)bench_uart_dropped_bytes(), (unsigned long)bench_uart_rx_errors());
     SEGGER_RTT_printf(0, "\n[BENCH ERROR] %s (%ld) allocator_failures=%lu last_request=%lu uart_dropped_bytes=%lu publish_errors=%lu rx_timeouts=%lu worker_errors=%lu spin_errors=%lu\n",
         stage, (long)code, (unsigned long)a.failures, (unsigned long)a.last_failed_request,
         (unsigned long)bench_uart_dropped_bytes(), (unsigned long)g_publish_errors,
@@ -730,6 +733,10 @@ static void micro_ros_task(void *argument)
     SEGGER_RTT_printf(0, "[RECOVERY] normal_exchange=%s\n",
         (g_received && g_seen == ALL_SUBS_MASK && !g_worker_errors && !g_timeouts && !g_publish_errors && !g_spin_errors && !g_unexpected_rx) ? "PASS" : "FAIL");
     report_stack_margin();
+    UBaseType_t controller_words = uxTaskGetStackHighWaterMark(g_controller);
+    if (controller_words < 64U) fatal("controller stack margin", (int32_t)controller_words);
+    SEGGER_RTT_printf(0,"[STACK] controller_unused_bytes=%lu PASS\n",
+        (unsigned long)(controller_words * sizeof(StackType_t)));
     uint32_t rounds=BENCH_WARMUP+BENCH_SAMPLES+1U;
     bool flow_ok=g_gate_pub_calls==rounds && g_gate_sub_calls==rounds*BENCH_SUBSCRIBERS;
     SEGGER_RTT_printf(0,"[APP FLOW] publish_calls=%lu receive_calls=%lu expected_rounds=%lu same_task_gate=%s\n",
@@ -754,7 +761,8 @@ static void micro_ros_task(void *argument)
     direct_ok=direct_ok && g_sfi_denials==BENCH_SAMPLES*BENCH_DIRECT_READ && g_sfi_checks>BENCH_SAMPLES;
 #endif
     uint32_t dropped = bench_uart_dropped_bytes();
-    SEGGER_RTT_printf(0,"[UART RX] dropped_bytes=%lu\n",(unsigned long)dropped);
+    SEGGER_RTT_printf(0,"[UART RX] dropped_bytes=%lu hardware_errors=%lu\n",
+        (unsigned long)dropped, (unsigned long)bench_uart_rx_errors());
     bool valid = dropped == 0U && direct_ok && calls_ok && flow_ok && g_policy_passes == BENCH_SUBSCRIBERS+1U && g_probe_passes == 2U * BENCH_SUBSCRIBERS && !warmup_errors && !total.failures && !total.invalid_frees &&
         g_iteration_stats.n == BENCH_SAMPLES &&
         g_bounds_stats.n == (BENCH_LOWFAT_ENABLED && BENCH_VALIDATE_EACH_MESSAGE ? BENCH_SAMPLES * (BENCH_SUBSCRIBERS + 1U) : 0U) &&

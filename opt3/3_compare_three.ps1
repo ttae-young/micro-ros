@@ -1,5 +1,5 @@
 param(
-    [ValidateSet(4,64,80,96)][int]$PayloadBytes=64,
+    [ValidateSet(4,64,80,96,128,256,512,1024,2048,4096)][int]$PayloadBytes=64,
     [ValidateSet(0,1)][int]$CheckAll=1,
     [ValidateSet(0,1)][int]$DirectRead=1
 )
@@ -14,4 +14,4 @@ $outputFile=Join-Path $PSScriptRoot "logs/${run}_comparison.csv"
 if ($LASTEXITCODE -ne 0) { throw 'Comparison failed. Run all three modes with the same BENCH_DIRECT_READ setting.' }
 Write-Host "Saved: $outputFile"
 Import-Csv -LiteralPath $outputFile | Where-Object { $_.metric -in @('pub_request_to_all_done','all_dispatch_excluding_middleware','middleware_internal_total','app_execution_total_excluding_middleware') } |
-    Format-Table metric,baseline_mean_us,mpu_mean_us,sfi_mean_us,mpu_mean_extra_us,sfi_mean_extra_us -AutoSize
+    Format-Table metric,baseline_mean_us,mpu_mean_us,sfi_mean_us,mpu_over_baseline,sfi_over_baseline -AutoSize

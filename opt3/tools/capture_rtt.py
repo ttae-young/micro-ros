@@ -18,7 +18,7 @@ def capture(elf):
                 f.write(line);f.flush()
                 print(line.decode('utf-8',errors='replace'),end='',flush=True)
                 if b'[BENCH DONE]' in line:
-                    done=True;break
+                    done=b'valid=YES' in line;break
                 if b'[BENCH ERROR]' in line or b'[BENCH INVALID: FAULT]' in line:break
     except KeyboardInterrupt:
         print('\nCapture interrupted; partial log retained.')

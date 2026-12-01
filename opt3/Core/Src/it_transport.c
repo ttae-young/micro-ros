@@ -13,9 +13,12 @@
 #ifdef RMW_UXRCE_TRANSPORT_CUSTOM
 
 // --- micro-ROS Transports ---
-#define UART_IT_BUFFER_SIZE 2048
+#define UART_IT_BUFFER_SIZE 8192
 
-static uint8_t it_buffer[UART_IT_BUFFER_SIZE];
+static uint8_t it_buffer[UART_IT_BUFFER_SIZE] __attribute__((section(".uart_rx_pool")));
+static volatile uint32_t rx_dropped;
+
+uint32_t bench_uart_dropped_bytes(void) { return rx_dropped; }
 static uint8_t it_data;
 static volatile size_t it_head = 0, it_tail = 0;
 
@@ -67,6 +70,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     if (next != it_head) {
         it_buffer[tail] = it_data;
         it_tail = next;
+    } else {
+        ++rx_dropped;
     }
 
     HAL_UART_Receive_IT(huart, &it_data, 1);

@@ -17,6 +17,7 @@
 #include <rclc/rclc.h>
 #include <rclc/executor.h>
 #include <rmw_microros/rmw_microros.h>
+#include <rmw_microxrcedds_c/config.h>
 #include <rcutils/allocator.h>
 #include <std_msgs/msg/u_int32_multi_array.h>
 #include "bench_payload.h"
@@ -43,6 +44,9 @@ void microros_deallocate(void *, void *);
 void *microros_reallocate(void *, size_t, void *);
 void *microros_zero_allocate(size_t, size_t, void *);
 
+_Static_assert(BENCH_OBJECT_BYTES == LOWFAT_BENCH_SLOT_BYTES, "LowFat class must match app region");
+_Static_assert(BENCH_SUBSCRIBERS + 1U <= LOWFAT_BENCH_SLOT_COUNT, "one slot per app task");
+uint32_t bench_uart_dropped_bytes(void);
 static statistics_t g_bounds_stats, g_iteration_stats;
 static uint32_t g_init_cycles, g_ros_alloc_calls;
 static void create_workers(void);
@@ -98,8 +102,10 @@ static bool g_received;
 static void fatal(const char *stage, int32_t code)
 {
     bench_allocator_stats_t a = bench_allocator_stats();
-    SEGGER_RTT_printf(0, "\n[BENCH ERROR] %s (%ld) allocator_failures=%lu last_request=%lu\n",
-        stage, (long)code, (unsigned long)a.failures, (unsigned long)a.last_failed_request);
+    SEGGER_RTT_printf(0, "\n[BENCH ERROR] %s (%ld) allocator_failures=%lu last_request=%lu uart_dropped_bytes=%lu publish_errors=%lu rx_timeouts=%lu worker_errors=%lu spin_errors=%lu\n",
+        stage, (long)code, (unsigned long)a.failures, (unsigned long)a.last_failed_request,
+        (unsigned long)bench_uart_dropped_bytes(), (unsigned long)g_publish_errors,
+        (unsigned long)g_timeouts, (unsigned long)g_worker_errors, (unsigned long)g_spin_errors);
     for (;;) { __NOP(); }
 }
 #define CHECK_RCL(call, stage) do { rcl_ret_t rc_ = (call); \
@@ -610,22 +616,24 @@ static void micro_ros_task(void *argument)
     }
     for(unsigned i=0;i<BENCH_SUBSCRIBERS;i++)
         if((uintptr_t)g_sub[i]!=(uintptr_t)g_pub+BENCH_OBJECT_BYTES*(i+1)) fatal("non-contiguous LowFat slots",i);
-    SEGGER_RTT_WriteString(0,"[LAYOUT] adjacent_128_byte_slots=PASS\n");
+    SEGGER_RTT_printf(0,"[LAYOUT] adjacent_slots=%u bytes_each=%u PASS\n", BENCH_SUBSCRIBERS + 1U, BENCH_OBJECT_BYTES);
     g_pub_wire.data.data = g_pub->payload;
     g_pub_wire.data.size = g_pub_wire.data.capacity = BENCH_PAYLOAD_WORDS;
     for (unsigned i=0; i<BENCH_SUBSCRIBERS; ++i) {
         g_sub_wire[i].data.data = g_sub[i]->payload;
         g_sub_wire[i].data.capacity = BENCH_PAYLOAD_WORDS;
     }
-    SEGGER_RTT_printf(0,"[PAYLOAD] bytes=%u check_all=%u slot_bytes=%u type=UInt32MultiArray\n",
-        BENCH_PAYLOAD_BYTES, BENCH_CHECK_ALL_WORDS, BENCH_OBJECT_BYTES);
+    SEGGER_RTT_printf(0,"[PAYLOAD] bytes=%u check_all=%u slot_bytes=%u type=UInt32MultiArray cdr_bytes=%u xrce_mtu=%u rx_history=%u tx_history=%u uart_baud=%u publish_timeout_ms=%u rx_timeout_ms=%u\n",
+        BENCH_PAYLOAD_BYTES, BENCH_CHECK_ALL_WORDS, BENCH_OBJECT_BYTES, BENCH_PAYLOAD_BYTES + 12U,
+        RMW_UXRCE_MAX_TRANSPORT_MTU, RMW_UXRCE_STREAM_HISTORY_INPUT, RMW_UXRCE_STREAM_HISTORY_OUTPUT,
+        BENCH_UART_BAUD, BENCH_PUBLISH_TIMEOUT_MS, BENCH_RX_TIMEOUT_MS);
     create_workers();
     SEGGER_RTT_printf(0, "[CORE] repeated_bounds=%d synthetic_alloc=0 periodic_read_in_timing=%u diagnostic_probes_outside_timing=1\n", BENCH_VALIDATE_EACH_MESSAGE,BENCH_DIRECT_READ);
     SEGGER_RTT_printf(0, "\n[COMPARE] mode=%d LowFat=%d MPU=%d SFI=%d subscribers=%d CPU_Hz=%lu warmup=%u samples=%u\n",
         BENCH_MODE, BENCH_LOWFAT_ENABLED, BENCH_MPU_ENABLED, BENCH_SFI_ENABLED, BENCH_SUBSCRIBERS,
         (unsigned long)SystemCoreClock, BENCH_WARMUP, BENCH_SAMPLES);
     SEGGER_RTT_printf(0, "PUB=%p object_bytes=%u allocator_pool_bytes=%u\n", (void *)g_pub,
-        BENCH_OBJECT_BYTES, BENCH_LOWFAT_ENABLED ? LOWFAT_NUM_REGIONS * LOWFAT_REGION_SIZE : 65536U);
+        BENCH_OBJECT_BYTES, BENCH_LOWFAT_ENABLED ? LOWFAT_POOL_BYTES : 65536U);
     for (uint32_t i = 0; i < BENCH_SUBSCRIBERS; ++i)
         SEGGER_RTT_printf(0, "SUB%u=%p data=%p\n", i + 1U, (void *)g_sub[i], (void *)&g_sub[i]->payload[0]);
     SEGGER_RTT_printf(0, "allocator_init_cycles=%lu object_alloc_cycles=%lu timer_pair_cycles=%lu\n",
@@ -650,6 +658,8 @@ static void micro_ros_task(void *argument)
     CHECK_RCL(rclc_node_init_default(&g_sub_node, "node_b", "", &g_support), "Node B");
     CHECK_RCL(rclc_publisher_init_default(&g_publisher, &g_pub_node,
         ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt32MultiArray), "bench_uint32_payload"), "publisher");
+    if (rmw_uros_set_publisher_session_timeout(rcl_publisher_get_rmw_handle(&g_publisher),
+        BENCH_PUBLISH_TIMEOUT_MS) != RMW_RET_OK) fatal("publisher timeout", 0);
 
     for (uint32_t i = 0; i < BENCH_SUBSCRIBERS; ++i) {
         g_subscriptions[i] = rcl_get_zero_initialized_subscription();
@@ -743,7 +753,9 @@ static void micro_ros_task(void *argument)
         (unsigned long)g_sfi_checks,(unsigned long)g_sfi_denials);
     direct_ok=direct_ok && g_sfi_denials==BENCH_SAMPLES*BENCH_DIRECT_READ && g_sfi_checks>BENCH_SAMPLES;
 #endif
-    bool valid = direct_ok && calls_ok && flow_ok && g_policy_passes == BENCH_SUBSCRIBERS+1U && g_probe_passes == 2U * BENCH_SUBSCRIBERS && !warmup_errors && !total.failures && !total.invalid_frees &&
+    uint32_t dropped = bench_uart_dropped_bytes();
+    SEGGER_RTT_printf(0,"[UART RX] dropped_bytes=%lu\n",(unsigned long)dropped);
+    bool valid = dropped == 0U && direct_ok && calls_ok && flow_ok && g_policy_passes == BENCH_SUBSCRIBERS+1U && g_probe_passes == 2U * BENCH_SUBSCRIBERS && !warmup_errors && !total.failures && !total.invalid_frees &&
         g_iteration_stats.n == BENCH_SAMPLES &&
         g_bounds_stats.n == (BENCH_LOWFAT_ENABLED && BENCH_VALIDATE_EACH_MESSAGE ? BENCH_SAMPLES * (BENCH_SUBSCRIBERS + 1U) : 0U) &&
         !g_publish_errors && !g_timeouts && !g_worker_errors && !g_spin_errors &&

@@ -4,7 +4,7 @@
 
 ## 페이로드와 SUB 처리량 실험
 
-첫 조건은 64B이고 다음 조건은 80B, 96B입니다. `Core/Inc/benchmark_config.h`의 `BENCH_PAYLOAD_BYTES`로 선택합니다. 새 4B 대조군도 같은 배열 메시지 타입과 같은 슬롯 크기를 씁니다. 이전 Int32 실험은 메시지 타입과 슬롯 크기가 달랐습니다.
+비교 크기는 **64 → 96 → 128 → 256 → 512 → 1024 → 2048 → 4096B**입니다. `Core/Inc/benchmark_config.h`의 `BENCH_PAYLOAD_BYTES`로 선택합니다. 새 4B 대조군도 같은 배열 메시지 타입과 같은 슬롯 크기를 씁니다. 이전 Int32 실험은 메시지 타입과 슬롯 크기가 달랐습니다.
 
 | 설정 | 측정 중 SUB 작업 |
 |---|---|
@@ -13,17 +13,37 @@
 
 PUB는 두 조건 모두 배열 전체를 생성해 한 번 발행합니다. 단어 값은 시퀀스에 단어 인덱스를 더한 값입니다. 매 반복 타이머를 닫은 뒤 제어 태스크가 SUB 네 개의 수신 데이터 전체를 대조합니다. 길이 또는 값이 맞지 않으면 해당 실행은 유효한 결과를 내지 않습니다.
 
-전송 타입은 `std_msgs/msg/UInt32MultiArray`이며 토픽은 `bench_uint32_payload`입니다. 빈 layout의 CDR 메타데이터 12B를 포함해 배열 데이터 64/80/96B는 각각 76/92/108B로 직렬화됩니다. XRCE와 직렬 프레임은 여기에 추가됩니다.
+전송 타입은 `std_msgs/msg/UInt32MultiArray`이며 토픽은 `bench_uint32_payload`입니다. 빈 layout을 사용해 CDR 직렬화 크기는 페이로드보다 12B 많습니다. 4096B는 CDR 4108B입니다. XRCE는 필요한 경우 단일 ROS 메시지를 여러 프레임으로 나누며, UART 전송 바이트는 프레이밍과 이스케이프 때문에 더 늘어날 수 있습니다.
 
-같은 크기에서 먼저 MODE 1/2/3을 모두 실행하세요. 전체 오버헤드는 `pub_request_to_all_done` 행의 `mpu_mean_extra_us`, `sfi_mean_extra_us`입니다. 100회 누적 차이는 같은 행의 `mpu_total_extra_us`, `sfi_total_extra_us`입니다. 둘 다 동일 조건 baseline을 빼서 계산합니다. 통신 변동을 보려면 같은 조건을 반복하고 모드 실행 순서를 바꿔 보세요.
+`pub_request_to_all_done` 행의 `baseline_mean_us`, `mpu_mean_us`, `sfi_mean_us`에 통신을 포함한 모드별 평균 시간이 나옵니다. `mpu_over_baseline`, `sfi_over_baseline`은 같은 크기 Baseline 대비 배율입니다. 100회의 누적 시간은 `baseline_total_us`, `mpu_total_us`, `sfi_total_us`로 확인할 수 있습니다.
 
 가설은 같은 크기에서 CHECK_ALL_WORDS를 0과 1로 바꿔 확인합니다. 두 조건의 SFI 추가 시간이 얼마나 달라졌는지 비교하고, `app_execution_total_excluding_middleware`, `middleware_internal_total`, `[SFI COUNTS]`도 함께 보세요. 64B에서는 전체 검증 시 SUB 네 개가 반복당 60개 단어를 추가로 읽습니다. `[MEASURED ALLOCATOR]`는 측정 100회 루프 앞뒤의 할당자 콜백 카운터 차이입니다.
+
+## 배포 ZIP 빠른 실행
+
+크기 8개와 모드 3개의 ELF를 포함한 ZIP에서는 CubeIDE로 다시 빌드하지 않고 한 번에 측정할 수 있습니다. 프로젝트가 `C:/micro-ros/freertos_app_payload_sweep`에 있게 ZIP을 푼 다음, Agent가 꺼져 있을 때만 첫 번째 PowerShell 창에서 실행합니다.
+
+```powershell
+Set-Location C:/micro-ros/freertos_app_payload_sweep
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\1_start_agent.ps1
+```
+
+두 번째 PowerShell 창에서 64B 세 모드부터 실행할 수 있습니다.
+
+```powershell
+Set-Location C:/micro-ros/freertos_app_payload_sweep
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\4_run_sweep.ps1 -PayloadBytes 64
+```
+
+`-PayloadBytes`를 빼면 8개 크기를 순서대로 측정합니다. `-Mode 3`을 추가하면 지정한 크기의 SFI만 실행합니다. 크기마다 세 모드가 모두 유효하면 `logs/`에 비교 CSV를 저장합니다. 배포 ELF는 모든 모드에서 SUB 4개, 전체 단어 검증, 직접 읽기 포함, 워밍업 10회와 측정 100회를 사용합니다. 가장 큰 메시지는 한 모드가 끝나는 데 수분이 걸릴 수 있습니다.
+
+UART는 보드와 배포 Agent 스크립트 모두 460800bps를 사용합니다. 예전 Agent가 켜져 있으면 종료한 뒤 이 ZIP의 `1_start_agent.ps1`을 실행하세요. micro-ROS custom transport MTU는 2048B이고 reliable TX/RX history는 4입니다. 4096B 메시지를 더 적은 XRCE 프레임으로 보내며 크기 8개에 같은 설정을 적용합니다. 기존 64B·96B도 새 조건으로 다시 측정하세요. `[PAYLOAD]`와 `[UART RX]`에서 전송 설정과 버린 UART 바이트 수를 확인할 수 있습니다. `tools/rebuild_transport_libraries.py`는 고정된 upstream 커밋으로 번들 라이브러리의 변경된 객체를 다시 빌드합니다.
 
 ## 유지한 기능
 
 - 실제 micro-ROS Publisher 1개와 Subscription 4개가 같은 토픽으로 통신합니다. ROS Node는 2개입니다.
 - FreeRTOS PUB 애플리케이션 태스크 1개와 SUB 애플리케이션 태스크 4개를 실행합니다. Executor는 수신용 4개입니다.
-- PUB/SUB 객체는 각각 128바이트 LowFat 슬롯에 인접하게 배치됩니다. 각 SUB의 ROS 배열은 자기 슬롯 안의 payload를 수신 버퍼로 직접 사용합니다. 배열의 포인터와 길이를 담은 ROS 구조체는 신뢰 영역에 둡니다.
+- PUB/SUB 객체는 각각 4128바이트 LowFat 슬롯에 인접하게 배치됩니다. 각 SUB의 ROS 배열은 자기 슬롯 안의 payload를 수신 버퍼로 직접 사용합니다. 배열의 포인터와 길이를 담은 ROS 구조체는 신뢰 영역에 둡니다.
 - PUB는 발행 호출에서 돌아온 뒤 SUB 수신 버퍼를 직접 읽는 동작을 수행합니다. 대상은 SUB1~4 순환이며, 이번 SUB 수신 처리 전이므로 OFF에서는 직전 수신 값을 읽습니다.
 - 정상 통신, 자기 객체/스택 접근, 다른 앱의 객체/스택 및 커널 접근, 차단 후 정상 통신 복구를 검사합니다.
 - LowFat config 파일 및 allocator 콜백 연결은 그대로 유지했습니다. 전역 malloc을 모두 가로채는 구현이라는 뜻은 아닙니다.
@@ -110,7 +130,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\YTY\STM32CubeI
 
 ## 결과 확인
 
-- 세 모드: LowFat self-test / 128-byte adjacency PASS, SUB1~4 각각 100/100, 오류 0, 복구 PASS.
+- 세 모드: LowFat self-test / 4128-byte adjacency PASS, SUB1~4 각각 100/100, 오류 0, 복구 PASS.
 - 직접 읽기 포함: `[DIRECT READ] measured=100`, MODE1 blocked=0, MODE2/3 blocked=100, 각 SUB 25회.
 - 정상 통신만: `[DIRECT READ] measured=0 blocked=0`, PRE/POST 차단 검사는 여전히 PASS.
 - MODE3: `[SFI SCOPE] ... MPU=0`, `[SFI COUNTS]`의 실제 검사 횟수 확인.

@@ -59,8 +59,10 @@
 #ifndef BENCH_PAYLOAD_BYTES
 #define BENCH_PAYLOAD_BYTES 64
 #endif
-#if BENCH_PAYLOAD_BYTES != 4 && BENCH_PAYLOAD_BYTES != 64 && BENCH_PAYLOAD_BYTES != 80 && BENCH_PAYLOAD_BYTES != 96
-#error "Choose 4, 64, 80 or 96 payload bytes"
+#if BENCH_PAYLOAD_BYTES != 4 && BENCH_PAYLOAD_BYTES != 64 && BENCH_PAYLOAD_BYTES != 80 && BENCH_PAYLOAD_BYTES != 96 && \
+    BENCH_PAYLOAD_BYTES != 128 && BENCH_PAYLOAD_BYTES != 256 && BENCH_PAYLOAD_BYTES != 512 && \
+    BENCH_PAYLOAD_BYTES != 1024 && BENCH_PAYLOAD_BYTES != 2048 && BENCH_PAYLOAD_BYTES != 4096
+#error "Choose 4, 64, 80, 96, 128, 256, 512, 1024, 2048 or 4096 payload bytes"
 #endif
 #define BENCH_PAYLOAD_WORDS (BENCH_PAYLOAD_BYTES / 4U)
 #ifndef BENCH_CHECK_ALL_WORDS
@@ -69,7 +71,9 @@
 #if BENCH_CHECK_ALL_WORDS != 0 && BENCH_CHECK_ALL_WORDS != 1
 #error "Choose first-word (0) or full payload verification (1)"
 #endif
-#define BENCH_OBJECT_BYTES 128U
+#define BENCH_MAX_PAYLOAD_BYTES 4096U
+/* Fixed MPU-aligned slot holds the maximum payload plus app bookkeeping. */
+#define BENCH_OBJECT_BYTES (BENCH_MAX_PAYLOAD_BYTES + 32U)
 #define BENCH_ALLOC_BYTES 48U
 /* One publisher node + one node owning N independent subscriptions.
  * Bundled RMW: max subscriptions=5, shared receive history=4.
@@ -88,12 +92,18 @@
 #if BENCH_DIRECT_READ != 0 && BENCH_DIRECT_READ != 1
 #error "BENCH_DIRECT_READ must be 0 or 1"
 #endif
+#ifndef BENCH_WARMUP
 #define BENCH_WARMUP 10U
+#endif
+#ifndef BENCH_SAMPLES
 #define BENCH_SAMPLES 100U
+#endif
 #define BENCH_PAUSE_MS 100U
-#define BENCH_RX_TIMEOUT_MS 2000U
+#define BENCH_UART_BAUD 460800U
+#define BENCH_RX_TIMEOUT_MS 5000U
+#define BENCH_PUBLISH_TIMEOUT_MS 5000U
 #define BENCH_DISCOVERY_MS 2000U
-#if (BENCH_SAMPLES == 0) || (BENCH_RX_TIMEOUT_MS > 5000)
+#if (BENCH_WARMUP == 0) || (BENCH_SAMPLES == 0) || (BENCH_RX_TIMEOUT_MS > 5000)
 #error "Use nonzero sample count and receive timeout <= 5000 ms"
 #endif
 #endif

@@ -26,7 +26,7 @@ for ((i=0; i<100; i++)); do
     sleep 0.1
 done
 if [[ $ready != 1 ]]; then echo 'Serial link startup timeout.' >&2; exit 1; fi
-ros2 run micro_ros_agent micro_ros_agent serial --dev /tmp/ttyMICROROS -b 115200 -v4 &
+ros2 run micro_ros_agent micro_ros_agent serial --dev /tmp/ttyMICROROS -b 460800 -v4 &
 agent_pid=$!
 # If either process exits, clean up the other one too.
 wait -n "$link_pid" "$agent_pid"

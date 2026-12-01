@@ -33,17 +33,36 @@ static void unlock(void) { BaseType_t ok = xSemaphoreGive(mutex); configASSERT(o
 #define MAX_SLOTS (LOWFAT_REGION_SIZE / LOWFAT_MIN_ALLOC_SIZE)
 
 #ifdef LOWFAT_HOST_TEST
-_Alignas(4096) uint8_t LOWFAT_HEAP[LOWFAT_NUM_REGIONS][LOWFAT_REGION_SIZE];
+_Alignas(4096) uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_REGIONS][LOWFAT_REGION_SIZE];
 #else
-uint8_t LOWFAT_HEAP[LOWFAT_NUM_REGIONS][LOWFAT_REGION_SIZE]
+uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_REGIONS][LOWFAT_REGION_SIZE]
     __attribute__((section(".lowfat_heap"), aligned(4096)));
 #endif
+_Alignas(32) static uint8_t LOWFAT_BENCH_HEAP[LOWFAT_BENCH_REGION_SIZE];
 static struct { size_t used; void *freelist; } regions[LOWFAT_NUM_REGIONS];
 /* 0 = unallocated, otherwise original request length. */
-static size_t requested[LOWFAT_NUM_REGIONS][MAX_SLOTS];
+static uint16_t requested[LOWFAT_STANDARD_REGIONS][MAX_SLOTS];
+static uint16_t bench_requested[LOWFAT_BENCH_SLOT_COUNT];
+
+static uint8_t *region_base(size_t region)
+{
+  return region == LOWFAT_STANDARD_REGIONS ? LOWFAT_BENCH_HEAP : LOWFAT_HEAP[region];
+}
+
+static size_t region_capacity(size_t region)
+{
+  return region == LOWFAT_STANDARD_REGIONS ? LOWFAT_BENCH_REGION_SIZE : LOWFAT_REGION_SIZE;
+}
+
+static uint16_t *request_length(size_t region, size_t slot)
+{
+  return region == LOWFAT_STANDARD_REGIONS ? &bench_requested[slot] : &requested[region][slot];
+}
 static size_t live;
 static bool initialized;
 _Static_assert(LOWFAT_REGION_SIZE % 16 == 0, "region alignment");
+_Static_assert(LOWFAT_BENCH_SLOT_BYTES % 32U == 0, "benchmark slot must match MPU granularity");
+_Static_assert(LOWFAT_MAX_ALLOC_SIZE <= UINT16_MAX, "request length must fit metadata");
 _Static_assert(LOWFAT_MIN_ALLOC_SIZE >= sizeof(void *), "free-list pointer must fit");
 
 bool lowfat_malloc_init(void)
@@ -51,7 +70,7 @@ bool lowfat_malloc_init(void)
   if (initialized) return true; /* Never reset a live allocator. */
   for (size_t i = 1; i <= LOWFAT_NUM_REGIONS; ++i)
     if (lowfat_sizes[i] < LOWFAT_MIN_ALLOC_SIZE || lowfat_sizes[i] % 16 ||
-        lowfat_sizes[i] > LOWFAT_REGION_SIZE) return false;
+        lowfat_sizes[i] > region_capacity(i - 1U)) return false;
 #ifndef LOWFAT_HOST_TEST
   memset(LOWFAT_HEAP, 0, sizeof(LOWFAT_HEAP)); /* Explicit init of NOLOAD SRAM2. */
   mutex = xSemaphoreCreateMutexStatic(&mutex_storage);
@@ -88,15 +107,21 @@ static size_t slot_for(size_t offset, size_t region, size_t block)
 LF_INLINE bool decode_pointer(const void *ptr, geometry_t *g)
 {
   uintptr_t p = (uintptr_t)ptr, start = (uintptr_t)&LOWFAT_HEAP[0][0];
-  if (p < start || p - start >= sizeof(LOWFAT_HEAP)) return false;
-  size_t delta = (size_t)(p - start);
-  g->region = delta / LOWFAT_REGION_SIZE;
-  g->offset = delta % LOWFAT_REGION_SIZE;
+  if (p >= start && p - start < sizeof(LOWFAT_HEAP)) {
+    size_t delta = (size_t)(p - start);
+    g->region = delta / LOWFAT_REGION_SIZE;
+    g->offset = delta % LOWFAT_REGION_SIZE;
+  } else {
+    start = (uintptr_t)LOWFAT_BENCH_HEAP;
+    if (p < start || p - start >= sizeof(LOWFAT_BENCH_HEAP)) return false;
+    g->region = LOWFAT_STANDARD_REGIONS;
+    g->offset = (size_t)(p - start);
+  }
   g->block = lowfat_sizes[g->region + 1];
   g->slot = slot_for(g->offset, g->region, g->block);
   g->object_offset = g->slot * g->block;
-  /* Equivalent to slot < REGION_SIZE / block, without a second division. */
-  return g->object_offset <= LOWFAT_REGION_SIZE - g->block;
+  /* Equivalent to slot < region capacity / block, without a second division. */
+  return g->object_offset <= region_capacity(g->region) - g->block;
 }
 
 size_t lowfat_index(const void *ptr)
@@ -111,7 +136,7 @@ size_t lowfat_size(const void *ptr)
 void *lowfat_base(const void *ptr)
 {
   geometry_t g;
-  return decode_pointer(ptr, &g) ? LOWFAT_HEAP[g.region] + g.object_offset : NULL;
+  return decode_pointer(ptr, &g) ? region_base(g.region) + g.object_offset : NULL;
 }
 size_t lowfat_buffer_size(const void *ptr)
 {
@@ -125,7 +150,7 @@ LF_INLINE bool locate_live(void *ptr, size_t *region, size_t *slot)
   if (!decode_pointer(ptr, &g) || g.offset != g.object_offset) return false;
   *region = g.region;
   *slot = g.slot;
-  return requested[*region][*slot] != 0;
+  return *request_length(*region, *slot) != 0;
 }
 
 LF_INLINE bool locate_containing_live(const void *ptr, size_t *region,
@@ -135,8 +160,8 @@ LF_INLINE bool locate_containing_live(const void *ptr, size_t *region,
   if (!decode_pointer(ptr, &g)) return false;
   *region = g.region;
   *slot = g.slot;
-  if (requested[*region][*slot] == 0) return false;
-  if (base) *base = LOWFAT_HEAP[g.region] + g.object_offset;
+  if (*request_length(*region, *slot) == 0) return false;
+  if (base) *base = region_base(g.region) + g.object_offset;
   return true;
 }
 
@@ -148,12 +173,12 @@ static void *allocate_selected_locked(size_t index, size_t size)
   if (ptr) {
     memcpy(&regions[r].freelist, ptr, sizeof(void *));
   } else {
-    if (block > LOWFAT_REGION_SIZE - regions[r].used) return NULL;
-    ptr = LOWFAT_HEAP[r] + regions[r].used;
+    if (block > region_capacity(r) - regions[r].used) return NULL;
+    ptr = region_base(r) + regions[r].used;
     regions[r].used += block;
   }
-  size_t slot = slot_for((uintptr_t)ptr - (uintptr_t)LOWFAT_HEAP[r], r, block);
-  requested[r][slot] = size;
+  size_t slot = slot_for((uintptr_t)ptr - (uintptr_t)region_base(r), r, block);
+  *request_length(r, slot) = size;
   ++live;
   return ptr;
 }
@@ -181,7 +206,7 @@ void *lowfat_malloc_index(size_t index, size_t size)
 
 static void release_slot_locked(void *ptr, size_t r, size_t slot)
 {
-  requested[r][slot] = 0;
+  *request_length(r, slot) = 0;
   memcpy(ptr, &regions[r].freelist, sizeof(void *));
   regions[r].freelist = ptr;
   --live;
@@ -234,11 +259,11 @@ void *lowfat_realloc(void *ptr, size_t size)
     unlock(); return NULL;
   }
   if (lowfat_heap_select(size) == r + 1) {
-    requested[r][slot] = size; unlock(); return ptr;
+    *request_length(r, slot) = size; unlock(); return ptr;
   }
   void *next = allocate_locked(size);
   if (next) {
-    size_t old_size = requested[r][slot];
+    size_t old_size = *request_length(r, slot);
     memcpy(next, ptr, size < old_size ? size : old_size);
 #if BENCH_OPT3
     release_slot_locked(ptr,r,slot);
@@ -262,7 +287,7 @@ size_t lowfat_requested_size(const void *ptr)
   size_t r, slot;
   void *base;
   size_t result = locate_containing_live(ptr, &r, &slot, &base) ?
-                  requested[r][slot] : 0;
+                  *request_length(r, slot) : 0;
   unlock();
   return result;
 }
@@ -276,7 +301,7 @@ bool lowfat_check_access(const void *ptr, size_t access_size)
   bool ok = locate_containing_live(ptr, &r, &slot, &base);
   if (ok) {
     size_t offset = (size_t)((uintptr_t)ptr - (uintptr_t)base);
-    size_t requested_size = requested[r][slot];
+    size_t requested_size = *request_length(r, slot);
     ok = offset <= requested_size && access_size <= requested_size - offset;
   }
   unlock();

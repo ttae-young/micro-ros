@@ -8,7 +8,7 @@ parser.add_argument("--bind-host",default="127.0.0.1")
 args=parser.parse_args()
 
 PORT = "COM7"
-BAUD = 115200
+BAUD = 460800
 TCP_PORT = 8888
 
 ser = serial.Serial(PORT, BAUD, timeout=0.01, write_timeout=1)

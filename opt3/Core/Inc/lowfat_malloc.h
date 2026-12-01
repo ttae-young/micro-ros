@@ -42,5 +42,5 @@ bool lowfat_is_ptr(const void *ptr);
 bool lowfat_is_heap_ptr(const void *ptr);
 bool lowfat_is_stack_ptr(const void *ptr);
 size_t lowfat_live_count(void) LF_SERVICE_API;
-extern uint8_t LOWFAT_HEAP[LOWFAT_NUM_REGIONS][LOWFAT_REGION_SIZE];
+extern uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_REGIONS][LOWFAT_REGION_SIZE];
 #endif

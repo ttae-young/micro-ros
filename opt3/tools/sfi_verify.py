@@ -120,7 +120,7 @@ def audit(name,ins,entry,allowed):
    if reg(op.split(',')[0]) in ('r13','r14','r15'):raise ValueError('MRS to control register')
   elif re.fullmatch(r'it[te]{0,3}',base):pass
   else:
-   arithmetic=('mov','movs','movw','movt','add','adds','sub','subs','cmp','cmn','tst','and','ands','orr','orrs','eor','eors','bic','bics','lsl','lsls','lsr','lsrs','asr','asrs','rsb','rsbs','uxtb','uxth','nop')
+   arithmetic=('mov','movs','movw','movt','add','adds','addw','sub','subs','subw','cmp','cmn','tst','and','ands','orr','orrs','eor','eors','bic','bics','lsl','lsls','lsr','lsrs','asr','asrs','rsb','rsbs','uxtb','uxth','nop')
    root=base
    if root not in arithmetic and root[-2:] in ('eq','ne','cs','cc','hi','ls','ge','lt','gt','le'):
     root=root[:-2]

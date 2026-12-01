@@ -62,7 +62,7 @@ extern uint32_t SystemCoreClock;
 #define configENABLE_FPU                         1
 #define configENABLE_MPU                         BENCH_MPU_ENABLED
 #define configUSE_MPU_WRAPPERS_V1                0
-#define configSYSTEM_CALL_STACK_SIZE             2048
+#define configSYSTEM_CALL_STACK_SIZE             1536
 #define configPROTECTED_KERNEL_OBJECT_POOL_SIZE  16
 #define configENABLE_ACCESS_CONTROL_LIST         0
 
@@ -77,7 +77,7 @@ extern uint32_t SystemCoreClock;
 #define configUSE_SB_COMPLETED_CALLBACK          ( 0 )
 #define configUSE_MINI_LIST_ITEM                ( 1 )
 #define configMINIMAL_STACK_SIZE                 ((uint16_t)128)
-#define configTOTAL_HEAP_SIZE                    ((size_t)65536)
+#define configTOTAL_HEAP_SIZE                    ((size_t)(32U * 1024U))
 #define configMAX_TASK_NAME_LEN                  ( 16 )
 #define configHEAP_CLEAR_MEMORY_ON_FREE          0
 #define configUSE_TRACE_FACILITY                 1

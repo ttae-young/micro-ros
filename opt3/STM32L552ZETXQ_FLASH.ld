@@ -165,6 +165,12 @@ SECTIONS
     *(.lowfat_heap)
   } >RAM2
 
+  /* UART ISR only publishes positions of bytes received since startup. */
+  .uart_rx_pool (NOLOAD) : ALIGN(32)
+  {
+    *(.uart_rx_pool)
+  } >RAM2
+
   ._user_heap_stack :
   {
     . = ALIGN(8);

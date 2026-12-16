@@ -4,6 +4,7 @@
 
 #include "main.h"
 #include "cmsis_os.h"
+#include "bench_profile.h"
 
 #include <unistd.h>
 #include <stdio.h>
@@ -52,21 +53,29 @@ bool cubemx_transport_close(struct uxrCustomTransport * transport){
 
 size_t cubemx_transport_write(struct uxrCustomTransport* transport, const uint8_t * buf, size_t len, uint8_t * err){
     UART_HandleTypeDef * uart = (UART_HandleTypeDef*) transport->args;
-
-    HAL_StatusTypeDef ret;
+    HAL_StatusTypeDef ret = HAL_BUSY;
+#if BENCH_PROFILE
+    uint32_t start = bench_profile_clock();
+#endif
     if (uart->gState == HAL_UART_STATE_READY){
         ret = HAL_UART_Transmit_IT(uart, (uint8_t *)buf, len);
         while (ret == HAL_OK && uart->gState != HAL_UART_STATE_READY){
             HAL_Delay(1);
         }
 
-        return (ret == HAL_OK) ? len : 0;
-    }else{
-        return 0;
     }
+#if BENCH_PROFILE
+    bench_profile_record(PROFILE_UART_TX, bench_profile_clock() - start);
+#endif
+    return (ret == HAL_OK) ? len : 0;
 }
 
 size_t cubemx_transport_read(struct uxrCustomTransport* transport, uint8_t* buf, size_t len, int timeout, uint8_t* err){
+#if BENCH_PROFILE
+    /* Empty polls stay in RCL/XRCE elapsed time, avoiding timer reads on a hot path. */
+    if (it_head == it_tail || len == 0U) return 0;
+    uint32_t start = bench_profile_clock();
+#endif
     size_t wrote = 0;
     while ((it_head != it_tail) && (wrote < len)){
         size_t head = it_head;
@@ -75,6 +84,9 @@ size_t cubemx_transport_read(struct uxrCustomTransport* transport, uint8_t* buf,
         wrote++;
     }
 
+#if BENCH_PROFILE
+    if (wrote) bench_profile_record(PROFILE_UART_RX, bench_profile_clock() - start);
+#endif
     return wrote;
 }
 

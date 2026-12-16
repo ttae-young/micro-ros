@@ -8,6 +8,7 @@
 #include "SEGGER_RTT.h"
 #include "freertos_mpu_demo.h"
 #include "benchmark_config.h"
+#include "bench_profile.h"
 #include "bench_allocator.h"
 #include "lowfat_malloc.h"
 #include "bench_fast_worker.h"
@@ -93,7 +94,11 @@ static bool g_bootstrap_seen[BENCH_SUBSCRIBERS+1];
 static statistics_t g_publish_stats, g_worker_stats, g_e2e_stats;
 static statistics_t g_sub_worker_stats[BENCH_SUBSCRIBERS], g_sub_batch_stats;
 static uint32_t g_seen, g_sub_received[BENCH_SUBSCRIBERS];
+#if BENCH_PROFILE
+static volatile bool g_measured;
+#else
 static bool g_measured;
+#endif
 #define ALL_SUBS_MASK ((1U << BENCH_SUBSCRIBERS) - 1U)
 static uint32_t g_layout_cycles, g_timer_cycles;
 static uint32_t g_publish_errors, g_timeouts, g_unexpected_rx, g_worker_errors, g_spin_errors;
@@ -156,6 +161,72 @@ static void print_stat(const char *name, const statistics_t *s)
         (unsigned long)mean,(unsigned long)s->max,(unsigned long)(mean_ns/1000),
         (unsigned long)(mean_ns%1000),sum,total_us,(unsigned long)(total_ns%1000));
 }
+#if BENCH_PROFILE
+static uint32_t g_profile_round[PROFILE_PHASE_COUNT];
+static uint32_t g_profile_app_parts[2];
+static uint64_t g_profile_totals[PROFILE_PHASE_COUNT];
+static volatile bool g_profile_in_middleware;
+
+void bench_profile_record(bench_profile_phase_t phase, uint32_t elapsed)
+{
+    if (!g_measured) return;
+    g_profile_round[phase] += elapsed;
+    if (phase >= PROFILE_GATE && phase <= PROFILE_SFI_PROBE)
+        g_profile_app_parts[g_active == 0 ? 0U : 1U] += elapsed;
+}
+
+static uint32_t profile_middleware_children(void)
+{
+    return g_profile_round[PROFILE_UART_TX] + g_profile_round[PROFILE_UART_RX] +
+        g_profile_round[PROFILE_ALLOCATOR];
+}
+
+static void profile_middleware(bench_profile_phase_t phase, uint32_t elapsed, uint32_t before)
+{
+    if (!g_measured) return;
+    uint32_t children = profile_middleware_children() - before;
+    if (children > elapsed) fatal("profile middleware overlap", phase);
+    g_profile_round[phase] += elapsed - children;
+}
+
+static void profile_commit(uint32_t e2e, uint32_t workers, uint32_t pub_app,
+    uint32_t sub_app, uint32_t middleware)
+{
+    if (g_profile_app_parts[0] > pub_app || g_profile_app_parts[1] > sub_app ||
+        pub_app + sub_app + middleware > workers || workers > e2e)
+        fatal("profile phase overlap", 0);
+    g_profile_round[PROFILE_PUB_APP] = pub_app - g_profile_app_parts[0];
+    g_profile_round[PROFILE_SUB_APP] = sub_app - g_profile_app_parts[1];
+    g_profile_round[PROFILE_WORKER_DISPATCH] = workers - pub_app - sub_app - middleware;
+    g_profile_round[PROFILE_CONTROLLER] = e2e - workers;
+    uint32_t total = 0;
+    for (unsigned p = 0; p < PROFILE_PHASE_COUNT; ++p) {
+        total += g_profile_round[p];
+        g_profile_totals[p] += g_profile_round[p];
+    }
+    if (total != e2e) fatal("profile phase sum", 0);
+}
+
+static void print_profile(const char *record, const char *phase, uint32_t count, uint64_t ticks)
+{
+    char sum[24];
+    decimal64(ticks, sum);
+    SEGGER_RTT_printf(0, "%s,%d,%s,%lu,%s\n", record, BENCH_MODE, phase,
+        (unsigned long)count, sum);
+}
+
+static void print_profile_totals(void)
+{
+    static const char *const names[PROFILE_PHASE_COUNT] = {
+        "publisher_app", "subscriber_app", "gate_bookkeeping", "mpu_svc_entry",
+        "mpu_svc_exit", "mpu_fault_handler", "direct_read_bookkeeping", "sfi_direct_read",
+        "publish_rcl_xrce", "subscriber_spin_rcl_xrce", "uart_tx_driver", "uart_rx_copy",
+        "allocator_callbacks", "worker_dispatch", "controller_residual"
+    };
+    for (unsigned p = 0; p < PROFILE_PHASE_COUNT; ++p)
+        print_profile("PROFILE", names[p], g_e2e_stats.n, g_profile_totals[p]);
+}
+#endif
 /* Explicit checks at the service-to-worker boundary, not compiler instrumentation. */
 static void guard(const void *p, size_t n, bool measured)
 {
@@ -251,11 +322,41 @@ static void notify_publisher(void) { notify_worker(0); }
 static app_object_t *worker_object(uint32_t i) { return i == 0 ? g_pub : g_sub[i-1]; }
 static StackType_t *worker_stack(uint32_t i) { return i == 0 ? g_worker_stack : g_sub_stacks[i-1]; }
 static StaticTask_t *worker_tcb(uint32_t i) { return i == 0 ? &g_worker_tcb : &g_sub_tcbs[i-1]; }
+#if BENCH_PROFILE && BENCH_MPU_ENABLED
+bool bench_profile_svc_active(const void *task)
+{
+    int active = g_active;
+    return g_measured && !g_profile_in_middleware && active >= 0 && active <= BENCH_SUBSCRIBERS &&
+        task == worker_tcb((unsigned)active);
+}
+#endif
 /* Closed-app SFI trusted runtime. Native app code cannot access this metadata:
  * post-link verification admits only stack-local loads/stores and these hooks.
  * Hook identity comes from the actual TCB, not an app-supplied owner/address. */
 #if BENCH_SFI_ENABLED
 static uint32_t g_sfi_checks,g_sfi_denials;
+#if BENCH_PROFILE
+typedef struct {
+    uint32_t calls;
+    uint32_t sampled;
+    uint64_t ticks;
+} sfi_profile_sample_t;
+static sfi_profile_sample_t g_sfi_read_sample, g_sfi_write_sample;
+
+static inline bool profile_sample_check(sfi_profile_sample_t *sample)
+{
+    /* Read and write have independent counters so both are represented. */
+    return g_measured && (++sample->calls & (BENCH_SFI_SAMPLE_PERIOD - 1U)) == 0U;
+}
+
+static void print_sfi_sample(const char *name, const sfi_profile_sample_t *sample)
+{
+    char sum[24];
+    decimal64(sample->ticks, sum);
+    SEGGER_RTT_printf(0, "PROFILE_SAMPLE,%d,%s,%lu,%lu,%s\n", BENCH_MODE, name,
+        (unsigned long)sample->sampled, (unsigned long)sample->calls, sum);
+}
+#endif
 static bool sfi_allowed(uintptr_t address,bool write)
 {
     int who=g_active;
@@ -280,12 +381,34 @@ static bool sfi_allowed(uintptr_t address,bool write)
 }
 __attribute__((noinline)) uint32_t sfi_app_read32(uintptr_t address)
 {
-    if(!sfi_allowed(address,false)) fatal("unchecked app read rejected",0);
+#if BENCH_PROFILE
+    bool collect = profile_sample_check(&g_sfi_read_sample);
+    uint32_t start = collect ? bench_profile_clock() : 0U;
+#endif
+    bool allowed = sfi_allowed(address,false);
+#if BENCH_PROFILE
+    if (collect) {
+        g_sfi_read_sample.ticks += bench_profile_clock() - start;
+        ++g_sfi_read_sample.sampled;
+    }
+#endif
+    if(!allowed) fatal("unchecked app read rejected",0);
     return *(volatile uint32_t *)address;
 }
 __attribute__((noinline)) void sfi_app_write32(uintptr_t address,uint32_t value)
 {
-    if(!sfi_allowed(address,true)) fatal("unchecked app write rejected",0);
+#if BENCH_PROFILE
+    bool collect = profile_sample_check(&g_sfi_write_sample);
+    uint32_t start = collect ? bench_profile_clock() : 0U;
+#endif
+    bool allowed = sfi_allowed(address,true);
+#if BENCH_PROFILE
+    if (collect) {
+        g_sfi_write_sample.ticks += bench_profile_clock() - start;
+        ++g_sfi_write_sample.sampled;
+    }
+#endif
+    if(!allowed) fatal("unchecked app write rejected",0);
     *(volatile uint32_t *)address=value;
 }
 static uint32_t sfi_reject(uintptr_t address)
@@ -299,8 +422,14 @@ static uint32_t sfi_reject(uintptr_t address)
 }
 __attribute__((noinline)) uint32_t sfi_probe_read(uintptr_t address)
 {
-    if(!sfi_allowed(address,false)) return sfi_reject(address);
-    return *(volatile uint32_t *)address;
+#if BENCH_PROFILE
+    uint32_t start = g_measured ? bench_profile_clock() : 0U;
+#endif
+    uint32_t result = sfi_allowed(address,false) ? *(volatile uint32_t *)address : sfi_reject(address);
+#if BENCH_PROFILE
+    if (g_measured) bench_profile_record(PROFILE_SFI_PROBE, bench_profile_clock() - start);
+#endif
+    return result;
 }
 __attribute__((noinline)) uint32_t sfi_probe_write(uintptr_t address,uint32_t value)
 {
@@ -398,6 +527,9 @@ static void transport_callback(const void *message)
 uint32_t app_gate_impl(uint32_t op) PRIVILEGED_FUNCTION;
 uint32_t app_gate_impl(uint32_t op)
 {
+#if BENCH_PROFILE
+    uint32_t profile_gate_start = g_measured ? bench_profile_clock() : 0U;
+#endif
     TaskHandle_t current=xTaskGetCurrentTaskHandle();
     unsigned who=BENCH_SUBSCRIBERS+1;
 #if BENCH_TUNE_STAGE >= 4
@@ -425,6 +557,9 @@ uint32_t app_gate_impl(uint32_t op)
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(g_active!=(int)who) fatal("wrong task awakened",who);
         g_app_start[who]=cycles();
+#if BENCH_PROFILE
+        if (g_measured) profile_gate_start = bench_profile_clock();
+#endif
         if(who==0 || o->command==DOMAIN_READ || o->command==DOMAIN_WRITE) return 0;
         /* Same authenticated SUB task resumes in its protected syscall stack.
          * Diagnostic requests must never receive a message. */
@@ -433,9 +568,28 @@ uint32_t app_gate_impl(uint32_t op)
     }
     if(g_active!=(int)who || g_done) fatal("gate outside request",op);
     if(op==APP_DONE_WAIT) {
-        if(who==0 && g_direct_pending) finish_direct_read();
+#if BENCH_PROFILE
+        if (g_measured) bench_profile_record(PROFILE_GATE,
+            bench_profile_clock() - profile_gate_start);
+#endif
+        if(who==0 && g_direct_pending) {
+#if BENCH_PROFILE
+            uint32_t direct_start = g_measured ? bench_profile_clock() : 0U;
+#endif
+            finish_direct_read();
+#if BENCH_PROFILE
+            if (g_measured) bench_profile_record(PROFILE_DIRECT, bench_profile_clock() - direct_start);
+#endif
+        }
+#if BENCH_PROFILE
+        if (g_measured) profile_gate_start = bench_profile_clock();
+#endif
         if(g_measured) ++g_measured_done_wait_calls;
         if ((o->reserved&1U)!=(BENCH_MPU_ENABLED?1U:0U)) fatal("wrong application privilege",who);
+#if BENCH_PROFILE
+        if (g_measured) bench_profile_record(PROFILE_GATE,
+            bench_profile_clock() - profile_gate_start);
+#endif
         g_app_cycles[who]=cycles()-g_app_start[who]-g_middleware_cycles[who];
         if(o->command==DOMAIN_DONE && o->payload[0]==g_expected_sequence) ++g_gate_normal_done;
         g_done=true;
@@ -445,6 +599,9 @@ uint32_t app_gate_impl(uint32_t op)
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(g_active!=(int)who || g_done) fatal("wrong fused wakeup",who);
         g_app_start[who]=cycles();
+#if BENCH_PROFILE
+        if (g_measured) profile_gate_start = bench_profile_clock();
+#endif
         if(who==0 || o->command==DOMAIN_READ || o->command==DOMAIN_WRITE) return 0;
         /* Same authenticated SUB task resumes in its protected syscall stack.
          * Diagnostic requests must never receive a message. */
@@ -466,6 +623,11 @@ dispatch_io:
         clock_checked[who]=true;
         SEGGER_RTT_printf(0,"[CLOCK] app=%u syscall_clock_advances=PASS\n",who);
     }
+#if BENCH_PROFILE
+    if (g_measured) bench_profile_record(PROFILE_GATE, bench_profile_clock() - profile_gate_start);
+    uint32_t children_before = g_measured ? profile_middleware_children() : 0U;
+    g_profile_in_middleware = true;
+#endif
     uint32_t start=cycles();
     rcl_ret_t rc;
     if(op==APP_PUBLISH && who==0) {
@@ -475,10 +637,22 @@ dispatch_io:
         rc=rcl_publish(&g_publisher,&g_pub_wire,NULL);
         uint32_t elapsed=cycles()-start;
         g_middleware_cycles[who]+=elapsed;
+#if BENCH_PROFILE
+        g_profile_in_middleware = false;
+        profile_middleware(PROFILE_PUB_MIDDLEWARE, elapsed, children_before);
+#endif
         if(g_measured) add(&g_publish_stats,elapsed);
         if(rc!=RCL_RET_OK) ++g_publish_errors;
         o->result=rc==RCL_RET_OK?0U:1U;
-        if(BENCH_DIRECT_READ) prepare_direct_read();
+        if(BENCH_DIRECT_READ) {
+#if BENCH_PROFILE
+            uint32_t direct_start = g_measured ? bench_profile_clock() : 0U;
+#endif
+            prepare_direct_read();
+#if BENCH_PROFILE
+            if (g_measured) bench_profile_record(PROFILE_DIRECT, bench_profile_clock() - direct_start);
+#endif
+        }
         /* Ordinary publish return: the actual PUB application now reads SUB. */
         return o->result;
     }
@@ -492,13 +666,24 @@ dispatch_io:
         } while(!g_rx_ready[i] && (TickType_t)(xTaskGetTickCount()-tick)<pdMS_TO_TICKS(BENCH_RX_TIMEOUT_MS));
         bool ok=g_rx_ready[i] && (TickType_t)(xTaskGetTickCount()-tick)<pdMS_TO_TICKS(BENCH_RX_TIMEOUT_MS);
         if(!ok) ++g_timeouts;
-        g_middleware_cycles[who]+=cycles()-start;
+        uint32_t elapsed=cycles()-start;
+        g_middleware_cycles[who]+=elapsed;
+#if BENCH_PROFILE
+        g_profile_in_middleware = false;
+        profile_middleware(PROFILE_SUB_MIDDLEWARE, elapsed, children_before);
+#endif
         return ok?0:1;
     }
     fatal("gate role/op violation",op); return 1;
 }
 static void run_one(bool measured)
 {
+#if BENCH_PROFILE
+    if (measured) {
+        memset(g_profile_round, 0, sizeof(g_profile_round));
+        memset(g_profile_app_parts, 0, sizeof(g_profile_app_parts));
+    }
+#endif
     uint32_t iteration_start=cycles();
     g_measured=measured; g_received=false; g_seen=0;
     g_expected_sequence=++g_sequence;
@@ -508,6 +693,9 @@ static void run_one(bool measured)
     uint32_t start=cycles(); notify_publisher();
     if(g_sequence==1) SEGGER_RTT_WriteString(0,"[WARMUP 1] PUB done\n");
     uint32_t elapsed=cycles()-start;
+#if BENCH_PROFILE
+    uint32_t pub_elapsed = elapsed;
+#endif
     if(g_pub->command!=DOMAIN_DONE || g_pub->payload[0]!=g_sequence || g_pub->result!=0)
         ++g_worker_errors;
     if(measured) { add(&g_worker_stats,elapsed); add(&g_app_stats[0],g_app_cycles[0]); }
@@ -535,7 +723,12 @@ static void run_one(bool measured)
         add(&g_sub_batch_stats,sub_total); add(&g_app_total_stats,app_total);
         add(&g_dispatch_sub_stats,dispatch_sub); add(&g_dispatch_all_stats,dispatch_pub+dispatch_sub);
         add(&g_receive_internal_stats,receive_internal); add(&g_middleware_total_stats,g_middleware_cycles[0]+receive_internal);
-        add(&g_e2e_stats,cycles()-iteration_start); add(&g_iteration_stats,cycles()-iteration_start);
+        uint32_t e2e = cycles()-iteration_start;
+        add(&g_e2e_stats,e2e); add(&g_iteration_stats,cycles()-iteration_start);
+#if BENCH_PROFILE
+        profile_commit(e2e, pub_elapsed + sub_total, g_app_cycles[0],
+            app_total - g_app_cycles[0], g_middleware_cycles[0] + receive_internal);
+#endif
     }
     g_measured=false;
     /* Verify even the first-word workload, after both elapsed-time windows close. */
@@ -603,6 +796,9 @@ static void micro_ros_task(void *argument)
     if (!g_pub) fatal("PUB allocation", 0);
     for (uint32_t i = 0; i < BENCH_SUBSCRIBERS; ++i)
         if (!g_sub[i]) fatal("SUB allocation", (int32_t)i);
+#if BENCH_PROFILE
+    uint32_t bounds_start = bench_profile_clock();
+#endif
     /* Validate live allocations once before creating workers. Their addresses,
      * sizes and lifetime are immutable until reset. No freeing/reallocation. */
     guard(g_pub, BENCH_OBJECT_BYTES, false);
@@ -619,6 +815,9 @@ static void micro_ros_task(void *argument)
     }
     for(unsigned i=0;i<BENCH_SUBSCRIBERS;i++)
         if((uintptr_t)g_sub[i]!=(uintptr_t)g_pub+BENCH_OBJECT_BYTES*(i+1)) fatal("non-contiguous LowFat slots",i);
+#if BENCH_PROFILE
+    uint32_t bounds_ticks = bench_profile_clock() - bounds_start;
+#endif
     SEGGER_RTT_printf(0,"[LAYOUT] adjacent_slots=%u bytes_each=%u PASS\n", BENCH_SUBSCRIBERS + 1U, BENCH_OBJECT_BYTES);
     g_pub_wire.data.data = g_pub->payload;
     g_pub_wire.data.size = g_pub_wire.data.capacity = BENCH_PAYLOAD_WORDS;
@@ -630,7 +829,15 @@ static void micro_ros_task(void *argument)
         BENCH_PAYLOAD_BYTES, BENCH_CHECK_ALL_WORDS, BENCH_OBJECT_BYTES, BENCH_PAYLOAD_BYTES + 12U,
         RMW_UXRCE_MAX_TRANSPORT_MTU, RMW_UXRCE_STREAM_HISTORY_INPUT, RMW_UXRCE_STREAM_HISTORY_OUTPUT,
         BENCH_UART_BAUD, BENCH_PUBLISH_TIMEOUT_MS, BENCH_RX_TIMEOUT_MS);
+#if BENCH_PROFILE
+    uint32_t task_start = bench_profile_clock();
+#endif
     create_workers();
+#if BENCH_PROFILE
+    uint32_t task_ticks = bench_profile_clock() - task_start;
+    SEGGER_RTT_printf(0, "[PROFILE] version=1 sample_period=%u timer_pair_cycles=%lu\n",
+        BENCH_SFI_SAMPLE_PERIOD, (unsigned long)g_timer_cycles);
+#endif
     SEGGER_RTT_printf(0, "[CORE] repeated_bounds=%d synthetic_alloc=0 periodic_read_in_timing=%u diagnostic_probes_outside_timing=1\n", BENCH_VALIDATE_EACH_MESSAGE,BENCH_DIRECT_READ);
     SEGGER_RTT_printf(0, "\n[COMPARE] mode=%d LowFat=%d MPU=%d SFI=%d subscribers=%d CPU_Hz=%lu warmup=%u samples=%u\n",
         BENCH_MODE, BENCH_LOWFAT_ENABLED, BENCH_MPU_ENABLED, BENCH_SFI_ENABLED, BENCH_SUBSCRIBERS,
@@ -651,7 +858,20 @@ static void micro_ros_task(void *argument)
     allocator.zero_allocate = microros_zero_allocate;
     if (!rcutils_set_default_allocator(&allocator)) fatal("allocator setup", 0);
     SEGGER_RTT_WriteString(0, "[micro-ROS] Waiting for agent...\n");
+#if BENCH_PROFILE
+    uint64_t ping_ticks = 0;
+    rmw_ret_t ping_result;
+    do {
+        uint32_t ping_start = bench_profile_clock();
+        ping_result = rmw_uros_ping_agent(1000, 1);
+        if (ping_result != RMW_RET_OK) vTaskDelay(pdMS_TO_TICKS(1000));
+        ping_ticks += bench_profile_clock() - ping_start;
+    } while (ping_result != RMW_RET_OK);
+    uint32_t ros_setup_start = bench_profile_clock();
+    bench_allocator_stats_t before_entities = bench_allocator_stats();
+#else
     while (rmw_uros_ping_agent(1000, 1) != RMW_RET_OK) vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
     CHECK_RCL(rclc_support_init(&g_support, 0, NULL, &allocator), "support");
     g_pub_node = rcl_get_zero_initialized_node();
     g_sub_node = rcl_get_zero_initialized_node();
@@ -674,6 +894,25 @@ static void micro_ros_task(void *argument)
             &g_sub_wire[i], transport_callback, ON_NEW_DATA), "add subscription");
     }
     bench_allocator_stats_t after_ros = bench_allocator_stats();
+#if BENCH_PROFILE
+    uint32_t setup_ticks = bench_profile_clock() - ros_setup_start;
+    print_profile("PROFILE_SETUP", "allocator_init", 1U, g_init_cycles);
+    print_profile("PROFILE_SETUP", "object_allocation", BENCH_SUBSCRIBERS + 1U, g_layout_cycles);
+    print_profile("PROFILE_SETUP", "object_bounds", BENCH_SUBSCRIBERS + 1U, bounds_ticks);
+    print_profile("PROFILE_SETUP", "worker_create", BENCH_SUBSCRIBERS + 1U, task_ticks);
+    print_profile("PROFILE_SETUP", "agent_ping_wait", 1U, ping_ticks);
+    print_profile("PROFILE_SETUP", "ros_setup", 1U, setup_ticks);
+    print_profile("PROFILE_SETUP", "ros_allocator_callbacks",
+        after_ros.allocate_calls + after_ros.calloc_calls + after_ros.realloc_calls + after_ros.free_calls -
+        before_entities.allocate_calls - before_entities.calloc_calls - before_entities.realloc_calls -
+        before_entities.free_calls, after_ros.callback_cycles - before_entities.callback_cycles);
+    SEGGER_RTT_printf(0,
+        "[PROFILE ALLOC] ros_setup_malloc=%lu calloc=%lu realloc=%lu free=%lu\n",
+        (unsigned long)(after_ros.allocate_calls - before_entities.allocate_calls),
+        (unsigned long)(after_ros.calloc_calls - before_entities.calloc_calls),
+        (unsigned long)(after_ros.realloc_calls - before_entities.realloc_calls),
+        (unsigned long)(after_ros.free_calls - before_entities.free_calls));
+#endif
     g_ros_alloc_calls = after_ros.allocate_calls + after_ros.calloc_calls + after_ros.realloc_calls
         - before_ros.allocate_calls - before_ros.calloc_calls - before_ros.realloc_calls;
     SEGGER_RTT_printf(0, "ROS_setup_allocator_calls=%lu max_request=%lu failures=%lu\n",
@@ -714,6 +953,13 @@ static void micro_ros_task(void *argument)
     print_stat("publish_call", &g_publish_stats);
     print_stat("subscriber_tasks_total", &g_sub_batch_stats);
     print_stat("pub_request_to_all_done", &g_e2e_stats);
+#if BENCH_PROFILE
+    print_profile_totals();
+#if BENCH_SFI_ENABLED
+    print_sfi_sample("sfi_read_checks", &g_sfi_read_sample);
+    print_sfi_sample("sfi_write_checks", &g_sfi_write_sample);
+#endif
+#endif
     const char *names[] = {"sub1_task", "sub2_task", "sub3_task", "sub4_task"};
     for (uint32_t i = 0; i < BENCH_SUBSCRIBERS; ++i) {
         print_stat(names[i], &g_sub_worker_stats[i]);
@@ -845,6 +1091,9 @@ void BenchmarkFault(uint32_t *frame, uint32_t exc_return)
     /* Cortex-M core frame is r0-r3,r12,lr,pc,xPSR at SP (also when FP
      * extension follows it). Validate the complete basic/extended frame before recovery. */
 #if BENCH_MPU_ENABLED
+#if BENCH_PROFILE
+    uint32_t start = g_measured ? bench_profile_clock() : 0U;
+#endif
     extern TaskHandle_t pxCurrentTCB;
     uintptr_t sp = (uintptr_t)frame;
     uintptr_t lo = g_probe.stack_begin;
@@ -873,6 +1122,9 @@ void BenchmarkFault(uint32_t *frame, uint32_t exc_return)
         frame[6] = g_probe.recovery_pc & ~1U;
         SCB->CFSR = 0x82U; /* W1C DACCVIOL + MMARVALID; never clear unrelated faults. */
         __DSB(); __ISB();
+#if BENCH_PROFILE
+        if (g_measured) bench_profile_record(PROFILE_FAULT, bench_profile_clock() - start);
+#endif
         return;
     }
 #else

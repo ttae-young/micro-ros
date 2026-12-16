@@ -39,6 +39,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "bench_frame_copy.h"
+#include "bench_profile.h"
 
 /* MPU includes. */
 #include "mpu_wrappers.h"
@@ -1115,6 +1116,10 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                            uint8_t ucSystemCallNumber ) /* PRIVILEGED_FUNCTION */
     {
         extern TaskHandle_t pxCurrentTCB;
+#if BENCH_PROFILE
+        bool profile_svc = ucSystemCallNumber == SYSTEM_CALL_APP_GATE && bench_profile_svc_active(pxCurrentTCB);
+        uint32_t profile_start = profile_svc ? bench_profile_clock() : 0U;
+#endif
         extern UBaseType_t uxSystemCallImplementations[ NUM_SYSTEM_CALLS ];
         xMPU_SETTINGS * pxMpuSettings;
         uint32_t * pulSystemCallStack;
@@ -1248,6 +1253,9 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 " msr control, r0     \n" /* Write back new control value. */
                 ::: "r0", "r1", "memory"
             );
+#if BENCH_PROFILE
+            if (profile_svc) bench_profile_record(PROFILE_SVC_ENTRY, bench_profile_clock() - profile_start);
+#endif
         }
     }
 
@@ -1270,6 +1278,10 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                           uint32_t ulLR ) /* PRIVILEGED_FUNCTION */
     {
         extern TaskHandle_t pxCurrentTCB;
+#if BENCH_PROFILE
+        bool profile_svc = bench_profile_svc_active(pxCurrentTCB);
+        uint32_t profile_start = profile_svc ? bench_profile_clock() : 0U;
+#endif
         xMPU_SETTINGS * pxMpuSettings;
         uint32_t * pulTaskStack;
         uint32_t ulStackFrameSize, ulSystemCallLocation;
@@ -1389,6 +1401,9 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 " msr control, r0     \n" /* Write back new control value. */
                 ::: "r0", "r1", "memory"
             );
+#if BENCH_PROFILE
+            if (profile_svc) bench_profile_record(PROFILE_SVC_EXIT, bench_profile_clock() - profile_start);
+#endif
         }
     }
 

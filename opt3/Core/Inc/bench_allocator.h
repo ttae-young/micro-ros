@@ -7,6 +7,7 @@ typedef struct {
     uint32_t allocate_calls, calloc_calls, realloc_calls, free_calls;
     uint32_t failures, invalid_frees;
     size_t max_request, last_failed_request;
+    uint64_t callback_cycles;
 } bench_allocator_stats_t;
 bool bench_allocator_init(void);
 bench_allocator_stats_t bench_allocator_stats(void);

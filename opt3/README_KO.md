@@ -2,6 +2,8 @@
 
 프로젝트 이름: **freertos_app_payload**. 기본값은 MODE 3(SFI), 직접 접근 포함입니다.
 
+[구간별 오버헤드 측정과 2창 실행 방법](PROFILE_KO.md)
+
 ## 페이로드와 SUB 처리량 실험
 
 비교 크기는 **64 → 96 → 128 → 256 → 512 → 1024 → 2048 → 4096B**입니다. `Core/Inc/benchmark_config.h`의 `BENCH_PAYLOAD_BYTES`로 선택합니다. 새 4B 대조군도 같은 배열 메시지 타입과 같은 슬롯 크기를 씁니다. 이전 Int32 실험은 메시지 타입과 슬롯 크기가 달랐습니다.

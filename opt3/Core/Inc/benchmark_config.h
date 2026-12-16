@@ -45,6 +45,12 @@
 #define BENCH_SFI_ENABLED (BENCH_MODE == 3)
 #define BENCH_MPU_ENABLED (BENCH_MODE == 2)
 #define BENCH_LOWFAT_ENABLED (BENCH_MODE != 0)
+#ifndef BENCH_PROFILE
+#define BENCH_PROFILE 1
+#endif
+#if BENCH_PROFILE != 0 && BENCH_PROFILE != 1
+#error "BENCH_PROFILE must be 0 or 1"
+#endif
 /* Objects live for the whole run. 0 validates them once before worker use;
  * 1 repeats the same checks at every service/worker boundary for comparison.
  * Neither setting changes hardware MPU permissions. No synthetic allocation

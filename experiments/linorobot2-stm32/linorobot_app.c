@@ -9,6 +9,7 @@
 #include "task.h"
 #include "SEGGER_RTT.h"
 #include "bench_allocator.h"
+#include "bench_profile.h"
 #include "benchmark_config.h"
 #include "freertos_mpu_demo.h"
 #include <geometry_msgs/msg/twist.h>
@@ -17,41 +18,76 @@
 #include <rclc/rclc.h>
 #include <rmw_microros/rmw_microros.h>
 #include <uxr/client/transport.h>
+#include "lowfat_malloc.h"
 #include <math.h>
 
-#if BENCH_MODE != 1
-#error "This application profile is the baseline bring-up."
+#if BENCH_MODE != 1 && BENCH_MODE != 2
+#error "Linorobot2 requires Baseline (1) or MPU (2)."
+#endif
+#if !BENCH_PROFILE
+#error "Linorobot2 timings require BENCH_PROFILE=1."
 #endif
 
 enum { WARMUP = 10, SAMPLES = 100, TOTAL_ROUNDS = WARMUP + SAMPLES };
-static const float wheel_circumference = 0.065f * 3.14159265358979323846f;
-static const float half_track = 0.095f;
-static const float step_seconds = 0.02f;
-static const float rpm_limit = 180.0f;
-static const float encoder_rpm[][2] = {
-    {0, 0}, {30, 30}, {42, 66}, {68, 40}, {70, 70}, {-32, -32}, {-30, 30}, {12, -18}
+enum { RECEIVE_RCL, RECEIVE_READ, RECEIVE_WRITE, RECEIVE_ALLOC, VALIDATE, COPY_INPUT,
+       CONTROL_DISPATCH, SVC_ENTRY, SVC_EXIT, KINEMATICS, PID, ODOMETRY, PACK, PUBLISH_RCL,
+       PUBLISH_READ, PUBLISH_WRITE, PUBLISH_ALLOC, BOARD_TOTAL, PHASES };
+static const char *const phase_names[PHASES] = {
+    "receive_executor_other", "receive_uart_read", "receive_uart_write", "receive_allocator",
+    "command_validation", "dispatch_input_copy", "control_dispatch_and_gates", "mpu_svc_entry",
+    "mpu_svc_exit", "kinematics", "wheel_pid", "odometry", "pack_odometry", "publish_rcl_other",
+    "publish_uart_read", "publish_uart_write", "publish_allocator", "board_total"
 };
-
-typedef struct {
-    double integral;
-    double previous_error;
-} pid_state_t;
+#include "linorobot_control.h"
 
 static rcl_publisher_t publisher;
 static geometry_msgs__msg__Twist command;
 static nav_msgs__msg__Odometry odom;
 static char odom_frame[] = "odom";
 static char body_frame[] = "base_footprint";
-static pid_state_t left_pid, right_pid;
-static float x, y, heading;
-static volatile double left_pwm, right_pwm;
-static uint32_t rounds, app_cycles, publish_cycles;
+static uint32_t rounds, phase[PHASES], timer_pair_cycles;
+static uint64_t totals[PHASES];
+static uint32_t read_cycles, write_cycles, allocator_cycles, read_calls, write_calls;
+static uint32_t receive_read_calls, receive_write_calls, publish_read_calls, publish_write_calls;
+static bench_allocator_stats_t warmup_alloc;
+static bool measuring_middleware, received;
+static volatile bool measuring_control;
+static volatile bool active;
+static TaskHandle_t controller, worker;
+static StackType_t worker_stack[1024] __attribute__((aligned(32)));
+static StaticTask_t worker_tcb;
+static linorobot_control_t *control;
+static uint32_t segment_start, segment_svc_start, next_stage;
 
 extern UART_HandleTypeDef hlpuart1;
 bool cubemx_transport_open(struct uxrCustomTransport *);
 bool cubemx_transport_close(struct uxrCustomTransport *);
 size_t cubemx_transport_write(struct uxrCustomTransport *, const uint8_t *, size_t, uint8_t *);
 size_t cubemx_transport_read(struct uxrCustomTransport *, uint8_t *, size_t, int, uint8_t *);
+uint32_t bench_uart_dropped_bytes(void);
+uint32_t bench_uart_rx_errors(void);
+
+static uint32_t cycles(void)
+{
+    __DSB(); __ISB();
+    return DWT->CYCCNT;
+}
+
+void bench_profile_record(bench_profile_phase_t kind, uint32_t elapsed)
+{
+    if (kind == PROFILE_SVC_ENTRY) phase[SVC_ENTRY] += elapsed;
+    else if (kind == PROFILE_SVC_EXIT) phase[SVC_EXIT] += elapsed;
+    else if (measuring_middleware) {
+        if (kind == PROFILE_ALLOCATOR) allocator_cycles += elapsed;
+        else if (kind == PROFILE_UART_RX) { read_cycles += elapsed; ++read_calls; }
+        else if (kind == PROFILE_UART_TX) { write_cycles += elapsed; ++write_calls; }
+    }
+}
+
+bool bench_profile_svc_active(const void *task)
+{
+    return measuring_control && task == &worker_tcb;
+}
 
 static void fail(const char *stage, int code)
 {
@@ -71,85 +107,177 @@ static void check(const char *stage, rcl_ret_t status)
     if (status != RCL_RET_OK) fail(stage, status);
 }
 
-static double wheel_pid(pid_state_t *state, float target, float actual)
+static void split_calls(unsigned other, uint32_t elapsed)
 {
-    double error = target - actual;
-    double derivative = error - state->previous_error;
-    state->integral += error;
-    if (target == 0.0f && error == 0.0) {
-        state->integral = 0.0;
-        derivative = 0.0;
-    }
-    state->previous_error = error;
-    double output = 0.6 * error + 0.08 * state->integral + 0.02 * derivative;
-    return fmax(-255.0, fmin(255.0, output));
+    uint64_t children = (uint64_t)read_cycles + write_cycles + allocator_cycles;
+    if (children > elapsed) fail("middleware span overlap", 0);
+    phase[other] = elapsed - (uint32_t)children;
+    phase[other + 1U] = read_cycles;
+    phase[other + 2U] = write_cycles;
+    phase[other + 3U] = allocator_cycles;
 }
 
-static void control_step(const geometry_msgs__msg__Twist *twist, uint32_t round)
+uint32_t app_gate_impl(uint32_t op) PRIVILEGED_FUNCTION;
+uint32_t app_gate_impl(uint32_t op)
 {
-    float forward_rpm = (float)twist->linear.x * 60.0f / wheel_circumference;
-    float turn_rpm = (float)twist->angular.z * half_track * 60.0f / wheel_circumference;
-    float peak = fabsf(forward_rpm) + fabsf(turn_rpm);
-    if (peak > rpm_limit) {
-        float scale = rpm_limit / peak;
-        forward_rpm *= scale;
-        turn_rpm *= scale;
+    uint32_t end = cycles();
+    if (xTaskGetCurrentTaskHandle() != (TaskHandle_t)&worker_tcb)
+        fail("control gate caller", op);
+    if ((control->application_control & 1U) != BENCH_MPU_ENABLED)
+        fail("control privilege", op);
+    if (op != LINO_WAIT) {
+        if (!active || op != next_stage || op > LINO_DONE)
+            fail("control phase order", op);
+        uint32_t svc = phase[SVC_ENTRY] + phase[SVC_EXIT] - segment_svc_start;
+        if (svc > end - segment_start) fail("control SVC span overlap", op);
+        phase[KINEMATICS + op - LINO_KINEMATICS_END] = end - segment_start - svc;
+        ++next_stage;
+        if (op != LINO_DONE) {
+            segment_svc_start = phase[SVC_ENTRY] + phase[SVC_EXIT];
+            segment_start = cycles();
+            return 0;
+        }
+        active = false;
+        xTaskNotifyGive(controller);
     }
-
-    const float *actual = encoder_rpm[(round - 1U) % (sizeof encoder_rpm / sizeof encoder_rpm[0])];
-    left_pwm = wheel_pid(&left_pid, forward_rpm - turn_rpm, actual[0]);
-    right_pwm = wheel_pid(&right_pid, forward_rpm + turn_rpm, actual[1]);
-
-    float velocity = (actual[0] + actual[1]) * wheel_circumference / 120.0f;
-    float yaw_rate = (actual[1] - actual[0]) * wheel_circumference / (120.0f * half_track);
-    x += velocity * cosf(heading) * step_seconds;
-    y += velocity * sinf(heading) * step_seconds;
-    heading += yaw_rate * step_seconds;
-    odom.pose.pose.position.x = x;
-    odom.pose.pose.position.y = y;
-    odom.pose.pose.orientation.z = sinf(heading * 0.5f);
-    odom.pose.pose.orientation.w = cosf(heading * 0.5f);
-    odom.twist.twist.linear.x = velocity;
-    odom.twist.twist.angular.z = yaw_rate;
+    if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY) != 1U || !active)
+        fail("control notification", op);
+    next_stage = LINO_KINEMATICS_END;
+    segment_svc_start = phase[SVC_ENTRY] + phase[SVC_EXIT];
+    segment_start = cycles();
+    return 0;
 }
 
 static void on_twist(const void *input)
 {
-    const geometry_msgs__msg__Twist *twist = input;
-    if (!isfinite(twist->linear.x) || !isfinite(twist->angular.z) ||
-        fabs(twist->linear.x) > 2.0 || fabs(twist->angular.z) > 10.0) {
+    if (input != &command || received) fail("receive callback", 0);
+    received = true;
+}
+
+static void print_result(bool valid, bench_allocator_stats_t before, bench_allocator_stats_t after)
+{
+    SEGGER_RTT_printf(0, "[LINOROBOT PROFILE] version=1 mode=%u hz=%lu samples=%u timer_pair_cycles=%lu\n",
+        BENCH_MODE, (unsigned long)SystemCoreClock, SAMPLES, (unsigned long)timer_pair_cycles);
+    for (unsigned i = 0; i < PHASES; ++i) {
+        /* RTT's small printf has no 64-bit integer formatting. */
+        char count[21];
+        unsigned pos = sizeof(count) - 1U;
+        uint64_t value = totals[i];
+        count[pos] = '\0';
+        do { count[--pos] = (char)('0' + value % 10U); value /= 10U; } while (value);
+        SEGGER_RTT_printf(0, "LINOCSV,%u,%s,%u,%s\n", BENCH_MODE, phase_names[i], SAMPLES, &count[pos]);
+    }
+    SEGGER_RTT_printf(0, "[LINOROBOT ALLOC] malloc=%lu calloc=%lu realloc=%lu free=%lu failures=%lu invalid_frees=%lu\n",
+        (unsigned long)(after.allocate_calls - before.allocate_calls),
+        (unsigned long)(after.calloc_calls - before.calloc_calls),
+        (unsigned long)(after.realloc_calls - before.realloc_calls),
+        (unsigned long)(after.free_calls - before.free_calls),
+        (unsigned long)(after.failures - before.failures),
+        (unsigned long)(after.invalid_frees - before.invalid_frees));
+    SEGGER_RTT_printf(0, "[UART RX] dropped_bytes=%lu hardware_errors=%lu\n",
+        (unsigned long)bench_uart_dropped_bytes(), (unsigned long)bench_uart_rx_errors());
+    SEGGER_RTT_printf(0, "[LINOROBOT TRANSPORT CALLS] receive_read=%lu receive_write=%lu publish_read=%lu publish_write=%lu\n",
+        (unsigned long)receive_read_calls, (unsigned long)receive_write_calls,
+        (unsigned long)publish_read_calls, (unsigned long)publish_write_calls);
+    SEGGER_RTT_printf(0, "[BENCH DONE] workload=linorobot2 mode=%u valid=%s\n",
+        BENCH_MODE, valid ? "YES" : "NO");
+}
+
+static void handle_command(uint32_t spin_start, uint32_t spin_end)
+{
+    bool measured = rounds >= WARMUP;
+    uint32_t start = cycles();
+    if (!isfinite(command.linear.x) || !isfinite(command.angular.z) ||
+        fabs(command.linear.x) > 2.0 || fabs(command.angular.z) > 10.0) {
         fail("invalid Twist", 0);
     }
-
+    uint32_t end = cycles();
+    phase[VALIDATE] = end - start;
+    phase[RECEIVE_RCL] += start - spin_end;
+    start = end;
     uint32_t round = ++rounds;
-    uint32_t start = DWT->CYCCNT;
-    control_step(twist, round);
-    uint32_t control_cycles = DWT->CYCCNT - start;
-
-    /* Logical replay time identifies the response for the one-command-at-a-time host. */
+    control->command_forward = (float)command.linear.x;
+    control->command_turn = (float)command.angular.z;
+    control->round = round;
+    end = cycles();
+    phase[COPY_INPUT] = end - start;
+    start = end;
+    phase[SVC_ENTRY] = phase[SVC_EXIT] = 0;
+    measuring_control = measured;
+    active = true;
+    xTaskNotifyGive(worker);
+    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000)) != 1U || active)
+        fail("control completion", 0);
+    end = cycles();
+    measuring_control = false;
+    uint32_t app_cycles = phase[KINEMATICS] + phase[PID] + phase[ODOMETRY] + phase[SVC_ENTRY] + phase[SVC_EXIT];
+    if (app_cycles > end - start) fail("control span overlap", 0);
+    phase[CONTROL_DISPATCH] = end - start - app_cycles;
+    start = end;
+    odom.pose.pose.position.x = control->x;
+    odom.pose.pose.position.y = control->y;
+    odom.pose.pose.orientation.z = control->orientation_z;
+    odom.pose.pose.orientation.w = control->orientation_w;
+    odom.twist.twist.linear.x = control->velocity;
+    odom.twist.twist.angular.z = control->yaw_rate;
     odom.header.stamp.sec = (int32_t)(round / 50U);
     odom.header.stamp.nanosec = (round % 50U) * 20000000U;
-    start = DWT->CYCCNT;
+    read_cycles = write_cycles = allocator_cycles = read_calls = write_calls = 0;
+    measuring_middleware = measured;
+    end = cycles();
+    phase[PACK] = end - start;
+    start = end;
     rcl_ret_t status = rcl_publish(&publisher, &odom, NULL);
-    uint32_t sent_cycles = DWT->CYCCNT - start;
+    end = cycles();
+    measuring_middleware = false;
     check("publish Odometry", status);
+    if (round == WARMUP) warmup_alloc = bench_allocator_stats();
 
-    if (round > WARMUP && round <= TOTAL_ROUNDS) {
-        app_cycles += control_cycles;
-        publish_cycles += sent_cycles;
-    }
-    if (round == TOTAL_ROUNDS) {
-        SEGGER_RTT_printf(0, "[LINOROBOT RESULT] hz=%lu samples=%u control_total_cycles=%lu publish_total_cycles=%lu\n",
-            (unsigned long)SystemCoreClock, (unsigned)SAMPLES,
-            (unsigned long)app_cycles, (unsigned long)publish_cycles);
-        SEGGER_RTT_printf(0, "[BENCH DONE] workload=linorobot2 mode=1 valid=YES\n");
+    if (measured) {
+        publish_read_calls += read_calls;
+        publish_write_calls += write_calls;
+        split_calls(PUBLISH_RCL, end - start);
+        phase[BOARD_TOTAL] = end - spin_start;
+        uint64_t sum = 0;
+        for (unsigned i = 0; i < BOARD_TOTAL; ++i) sum += phase[i];
+        if (sum != phase[BOARD_TOTAL]) fail("board span mismatch", 0);
+        for (unsigned i = 0; i < PHASES; ++i) totals[i] += phase[i];
+        if (round == TOTAL_ROUNDS) {
+            bench_allocator_stats_t after = bench_allocator_stats();
+            print_result(bench_uart_dropped_bytes() == 0 && after.failures == warmup_alloc.failures &&
+                         after.invalid_frees == warmup_alloc.invalid_frees,
+                         warmup_alloc, after);
+        }
     }
 }
 
 static void linorobot_task(void *arg)
 {
     (void)arg;
+    controller = xTaskGetCurrentTaskHandle();
+    uint32_t start = cycles();
     if (!bench_allocator_init()) fail("LowFat init", 0);
+    uint32_t init_cycles = cycles() - start;
+    start = cycles();
+    control = lowfat_calloc(1, LOWFAT_BENCH_SLOT_BYTES);
+    if (!control || ((uintptr_t)control % 32U) != 0U) fail("control region", 0);
+    uint32_t allocation_cycles = cycles() - start;
+    start = cycles();
+#if BENCH_MPU_ENABLED
+    const TaskParameters_t parameters = {
+        .pvTaskCode = linorobot_worker, .pcName = "LinoControl",
+        .usStackDepth = sizeof(worker_stack) / sizeof(*worker_stack), .pvParameters = control,
+        .uxPriority = tskIDLE_PRIORITY + 4U, .puxStackBuffer = worker_stack,
+        .xRegions = {{control, LOWFAT_BENCH_SLOT_BYTES, tskMPU_REGION_READ_WRITE | tskMPU_REGION_EXECUTE_NEVER}, {0}, {0}},
+        .pxTaskBuffer = &worker_tcb
+    };
+    if (xTaskCreateRestrictedStatic(&parameters, &worker) != pdPASS) fail("control task", 0);
+#else
+    worker = xTaskCreateStatic(linorobot_worker, "LinoControl", sizeof(worker_stack) / sizeof(*worker_stack),
+        control, tskIDLE_PRIORITY + 4U, worker_stack, &worker_tcb);
+    if (!worker) fail("control task", 0);
+#endif
+    uint32_t task_cycles = cycles() - start;
     rmw_ret_t transport_status = rmw_uros_set_custom_transport(true, &hlpuart1, cubemx_transport_open,
         cubemx_transport_close, cubemx_transport_write, cubemx_transport_read);
     if (transport_status != RMW_RET_OK) fail("UART transport", transport_status);
@@ -163,6 +291,7 @@ static void linorobot_task(void *arg)
     SEGGER_RTT_WriteString(0, "[LINOROBOT] Waiting for Agent\n");
     while (rmw_uros_ping_agent(1000, 1) != RMW_RET_OK) vTaskDelay(pdMS_TO_TICKS(1000));
 
+    start = cycles();
     rclc_support_t support = {0};
     rcl_node_t node = rcl_get_zero_initialized_node();
     rcl_subscription_t subscription = rcl_get_zero_initialized_subscription();
@@ -182,11 +311,28 @@ static void linorobot_task(void *arg)
     check("executor", rclc_executor_init(&executor, &support.context, 1, &allocator));
     check("add subscription", rclc_executor_add_subscription(&executor, &subscription,
         &command, on_twist, ON_NEW_DATA));
-    SEGGER_RTT_WriteString(0, "[LINOROBOT READY] baseline LowFat=1 MPU=0 SFI=0 warmup=10 samples=100\n");
+    uint32_t ros_setup = cycles() - start;
+    SEGGER_RTT_printf(0, "[LINOROBOT BOOT] hz=%lu lowfat_init=%lu control_allocation=%lu control_task_create=%lu ros_setup=%lu\n",
+        (unsigned long)SystemCoreClock, (unsigned long)init_cycles, (unsigned long)allocation_cycles,
+        (unsigned long)task_cycles, (unsigned long)ros_setup);
+    SEGGER_RTT_printf(0, "[LINOROBOT READY] mode=%u LowFat=1 MPU=%u warmup=%u samples=%u\n",
+        BENCH_MODE, BENCH_MPU_ENABLED, WARMUP, SAMPLES);
 
     for (;;) {
+        read_cycles = write_cycles = allocator_cycles = read_calls = write_calls = 0;
+        received = false;
+        measuring_middleware = rounds >= WARMUP && rounds < TOTAL_ROUNDS;
+        start = cycles();
         rcl_ret_t status = rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
+        uint32_t end = cycles();
+        measuring_middleware = false;
         if (status != RCL_RET_TIMEOUT) check("spin", status);
+        if (received && rounds < TOTAL_ROUNDS) {
+            split_calls(RECEIVE_RCL, end - start);
+            receive_read_calls += read_calls;
+            receive_write_calls += write_calls;
+            handle_command(start, end);
+        }
         vTaskDelay(1);
     }
 }
@@ -195,13 +341,29 @@ void MPU_Demo_Start(void)
 {
     SEGGER_RTT_Init();
     SEGGER_RTT_SetFlagsUpBuffer(0, SEGGER_RTT_MODE_BLOCK_IF_FIFO_FULL);
+#if !BENCH_MPU_ENABLED
     __DMB();
     MPU->CTRL = 0U;
     __DSB();
     __ISB();
+#endif
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT = 0;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-    if (xTaskCreate(linorobot_task, "Linorobot", 4096, NULL,
+    uint32_t start = cycles();
+    timer_pair_cycles = cycles() - start;
+    if (xTaskCreate(linorobot_task, "Linorobot", 3072, NULL,
         (tskIDLE_PRIORITY + 3U) | portPRIVILEGE_BIT, NULL) != pdPASS) fail("task", 0);
+}
+
+void HardFault_Handler(void)
+{
+    SEGGER_RTT_printf(0, "[BENCH ERROR] linorobot2 HardFault CFSR=%lx\n", (unsigned long)SCB->CFSR);
+    for (;;) { __NOP(); }
+}
+
+void MemManage_Handler(void)
+{
+    SEGGER_RTT_printf(0, "[BENCH ERROR] linorobot2 MemManage CFSR=%lx\n", (unsigned long)SCB->CFSR);
+    for (;;) { __NOP(); }
 }

@@ -1,4 +1,4 @@
-"""Package the committed opt3 board support and the Linorobot2 baseline app."""
+"""Package the committed opt3 board support and the Linorobot2 timing app."""
 import argparse
 import io
 from pathlib import Path
@@ -12,16 +12,18 @@ NAME = "freertos_linorobot2"
 KEEP = {"1_start_agent.ps1", "2_flash_and_rtt.ps1", "serial_tcp_bridge.py", "start_agent_wsl.sh"}
 
 
-def compose(output, ref):
+def compose(output, ref, mode=1):
     board = subprocess.check_output(["git", "archive", "--format=zip", ref, "opt3/"], cwd=ROOT)
     with ZipFile(io.BytesIO(board)) as base, ZipFile(output, "w", ZIP_DEFLATED) as result:
+        if "opt3/Core/Inc/bench_profile.h" not in base.namelist():
+            raise ValueError("Use an opt3 Git ref with the shared profiling hooks")
         for item in base.infolist():
             path = item.filename.removeprefix("opt3/")
             if item.is_dir() or path.startswith(("validation/", "tools/")):
                 continue
             if "/" not in path and path.endswith((".md", ".cmd", ".ps1")) and path not in KEEP:
                 continue
-            if path in {"Core/Src/pubsub_app.c", "Core/Src/worker_domain.S"}:
+            if path == "Core/Src/pubsub_app.c":
                 continue
             data = base.read(item)
             if path == "start_agent_wsl.sh":
@@ -38,11 +40,19 @@ def compose(output, ref):
                 )
                 data = data.replace(b"'tools/capture_rtt.py') $Firmware", b"'tools/capture_rtt.py')")
             if path == "Core/Inc/benchmark_config.h":
-                data = data.replace(b"#define BENCH_MODE 3", b"#define BENCH_MODE 1")
+                data, replaced = re.subn(rb"(?m)^#define BENCH_MODE [123]\b",
+                                         f"#define BENCH_MODE {mode}".encode(), data)
+                if replaced != 1:
+                    raise ValueError("Expected one default BENCH_MODE in the board support")
+                data = re.sub(rb"(?m)^#define BENCH_PROFILE [01]\b", b"#define BENCH_PROFILE 1", data)
             result.writestr(f"{NAME}/{path}", data)
 
-        for path in ("README.md", "replay.py", "tools/capture_rtt.py"):
+        for path in ("README.md", "replay.py", "tools/capture_rtt.py", "tools/report_profile.py",
+                     "tools/profile_chart.py"):
             result.write(HERE / path, f"{NAME}/{path}")
+        result.writestr(f"{NAME}/run_replay_wsl.sh", (HERE / "run_replay_wsl.sh").read_bytes().replace(b"\r\n", b"\n"))
+        result.write(HERE / "linorobot_control.h", f"{NAME}/Core/Inc/linorobot_control.h")
+        result.write(HERE / "linorobot_control.c", f"{NAME}/Core/Src/linorobot_control.c")
         license_path = ROOT / "research/microros-workloads/linorobot2-humble/LICENSE"
         result.write(license_path, f"{NAME}/LICENSE-Linorobot2")
 
@@ -51,6 +61,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / f"{NAME}.zip")
     parser.add_argument("--ref", default="HEAD", help="Git ref supplying opt3 board support")
+    parser.add_argument("--mode", type=int, choices=(1, 2), default=1, help="1 Baseline, 2 MPU")
     args = parser.parse_args()
-    compose(args.output, args.ref)
+    compose(args.output, args.ref, args.mode)
     print(args.output.resolve())

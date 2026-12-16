@@ -2,12 +2,13 @@
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import subprocess
 import sys
 from threading import Thread
 from time import monotonic
 
-from report_profile import write_report
+from report_profile import PAYLOAD_SIZES, write_report
 
 
 WSL = ["wsl.exe", "-d", "Ubuntu-22.04", "--exec"]
@@ -68,9 +69,14 @@ def capture():
                 log.flush()
                 print(line.decode(errors="replace"), end="", flush=True)
                 if b"[LINOROBOT READY]" in line and replay is None:
-                    replay = subprocess.Popen([*WSL, "bash", script, run_id],
+                    fields = dict(re.findall(rb"(\w+)=(\d+)", line))
+                    size = int(fields[b"payload_bytes"]) if b"payload_bytes" in fields else None
+                    if size is not None and size not in PAYLOAD_SIZES:
+                        raise ValueError(f"Unsupported firmware payload size {size}")
+                    replay_timeout = 480 if size is not None and size >= 1024 else 150
+                    replay = subprocess.Popen([*WSL, "bash", script, run_id, str(size or ""), str(replay_timeout)],
                                               stdout=host_log, stderr=subprocess.STDOUT)
-                    deadline = monotonic() + 165
+                    deadline = monotonic() + replay_timeout + 20
                 if b"[BENCH ERROR]" in line:
                     raise RuntimeError(f"Firmware reported an error. See {path}")
                 if b"[BENCH DONE]" in line:

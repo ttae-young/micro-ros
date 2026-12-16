@@ -24,6 +24,45 @@ def registers(s):
   else:out.append(reg(part))
  return out
 
+def fp_words(operand):
+ m=re.fullmatch(r'\{d(\d+)(?:-d(\d+))?\}',operand)
+ if not m:raise ValueError('Unsupported floating-point register list')
+ first=int(m[1]);last=int(m[2] or m[1])
+ if not 0<=first<=last<=15:raise ValueError('Invalid floating-point register range')
+ return tuple(f's{word}' for word in range(first*2,(last+1)*2))
+
+def check_local_words(stack,offset,words):
+ if offset%4 or any(index>=len(stack) or stack[index]!='local'
+                   for index in range(offset//4,offset//4+words)):
+  raise ValueError('Access to saved frame/outside stack locals')
+
+def check_literals(ins,target,words,literals):
+ for address in range(target,target+4*words,4):
+  if address not in ins or ins[address][1]!='.word':
+   raise ValueError('Invalid PC-relative literal load')
+  literals.add(address)
+
+def check_float_math(mn,op):
+ args=[part.strip() for part in op.split(',')]
+ fp32=lambda value: bool(re.fullmatch(r's(?:[0-9]|[12][0-9]|3[01])',value))
+ gpr=lambda value: bool(re.fullmatch(r'r(?:[0-9]|1[012])',reg(value)))
+ fp64=lambda value: bool(re.fullmatch(r'd(?:[0-9]|1[0-5])',value))
+ if mn in ('vadd.f32','vsub.f32','vmul.f32','vdiv.f32','vfma.f32'):
+  valid=len(args)==3 and all(map(fp32,args))
+ elif mn in ('vcmp.f32','vcmpe.f32'):
+  valid=len(args)==2 and fp32(args[0]) and (fp32(args[1]) or args[1]=='#0.0')
+ elif mn=='vabs.f32':
+  valid=len(args)==2 and all(map(fp32,args))
+ elif mn=='vmov.f32':
+  valid=len(args)==2 and fp32(args[0]) and (fp32(args[1]) or args[1].startswith('#'))
+ elif mn=='vmov':
+  valid=(len(args)==2 and ((gpr(args[0]) and fp32(args[1])) or (fp32(args[0]) and gpr(args[1])))) or (
+   len(args)==3 and ((fp64(args[0]) and all(map(gpr,args[1:]))) or
+                     (all(map(gpr,args[:2])) and fp64(args[2]))))
+ elif mn=='vmrs':valid=args==['APSR_nzcv','fpscr']
+ else:valid=False
+ if not valid:raise ValueError(f'Unapproved floating-point instruction: {mn} {op}')
+
 def decode(elf,path,name):
  tools=list(Path('C:/ST').glob('STM32CubeIDE*/STM32CubeIDE/plugins/*gnu-tools*/tools/bin/arm-none-eabi-objdump.exe'))
  if not tools:raise ValueError('ARM objdump required for complete SFI validation')
@@ -49,8 +88,8 @@ def decode(elf,path,name):
  if pos!=lo+size:raise ValueError('Instruction extends outside app function')
  return out
 
-def audit(name,ins,entry,allowed):
- pending=[(entry,())]; states={}; calls=set(); maximum=0; literals=set()
+def audit(name,ins,entry,allowed,*,floating_point=False):
+ pending=[(entry,())]; states={}; calls=set(); maximum=0; literals=set(); literal_pairs=set()
  while pending:
   pc,stack=pending.pop()
   if pc in states:
@@ -75,6 +114,11 @@ def audit(name,ins,entry,allowed):
     if 'r15' in rs:
      if new:raise ValueError('Unbalanced return')
      successors=[]
+  elif floating_point and base in ('vpush','vpop'):
+   regs=fp_words(op)
+   if base=='vpush':new=regs+stack
+   elif stack[:len(regs)]!=regs:raise ValueError('Saved floating-point register frame overwritten')
+   else:new=stack[len(regs):]
   elif base in ('sub','add') and op.startswith('sp,'):
    m=re.fullmatch(r'sp,\s*(?:sp,\s*)?#(\d+)',op)
    if not m or int(m[1])%4:raise ValueError('Dynamic/unaligned SP update')
@@ -83,6 +127,34 @@ def audit(name,ins,entry,allowed):
    else:
     if len(stack)<n or any(x!='local' for x in stack[:n]):raise ValueError('SP skips control frame')
     new=stack[n:]
+  elif floating_point and base in ('vldr','vstr'):
+   m=re.fullmatch(r'([sd])(\d+),\s*\[(sp|pc)(?:,\s*#(\d+))?\]',op)
+   if not m or (m[1]=='s' and int(m[2])>31) or (m[1]=='d' and int(m[2])>15):
+    raise ValueError('Floating-point memory access outside local or literal form')
+   words=2 if m[1]=='d' else 1
+   offset=int(m[4] or 0)
+   if m[3]=='sp':check_local_words(stack,offset,words)
+   elif base=='vldr':check_literals(ins,((pc+4)&~3)+offset,words,literals)
+   else:raise ValueError('Floating-point store to literal pool')
+  elif floating_point and base in ('adr','add') and (base=='adr' or ', pc,' in op):
+   m=re.fullmatch(r'([^,]+),\s*(?:pc,\s*)?#(\d+)',op)
+   if not m or not re.fullmatch(r'r(?:[0-9]|1[012])',reg(m[1])) or nxt not in ins:
+    raise ValueError('Unsupported literal address calculation')
+   size2,mn2,op2=ins[nxt]
+   pair=re.fullmatch(r'([^,]+),\s*([^,]+),\s*\[([^\]]+)\]',op2)
+   if mn2!='ldrd' or not pair or reg(pair[3])!=reg(m[1]) or any(
+       not re.fullmatch(r'r(?:[0-9]|1[012])',reg(pair[i])) for i in (1,2)):
+    raise ValueError('Literal address calculation must feed the adjacent load')
+   check_literals(ins,((pc+4)&~3)+int(m[2]),2,literals)
+   literal_pairs.add(nxt)
+   # No edge can enter the load separately: the explicit LDRD verifier only
+   # accepts SP operands; this paired edge lands after the adjacent load.
+   successors=[nxt+size2]
+  elif floating_point and base in ('ldrd','strd'):
+   m=re.fullmatch(r'([^,]+),\s*([^,]+),\s*\[sp(?:,\s*#(\d+))?\]',op)
+   if not m or any(not re.fullmatch(r'r(?:[0-9]|1[012])',reg(m[i])) for i in (1,2)):
+    raise ValueError('Raw non-local doubleword access')
+   check_local_words(stack,int(m[3] or 0),2)
   elif base in ('ldr','str'):
    literal=re.fullmatch(r'([^,]+),\s*\[pc,\s*#(\d+)\]',op)
    if base=='ldr' and literal:
@@ -118,7 +190,10 @@ def audit(name,ins,entry,allowed):
   elif base=='mrs':
    if not re.fullmatch(r'r\d+,\s*CONTROL',op,re.I):raise ValueError('Unapproved system register read')
    if reg(op.split(',')[0]) in ('r13','r14','r15'):raise ValueError('MRS to control register')
-  elif re.fullmatch(r'it[te]{0,3}',base):pass
+  elif re.fullmatch(r'it[te]{0,3}',base):
+   if floating_point:raise ValueError('Predicated blocks are outside the Linorobot2 audit')
+  elif floating_point and base.startswith('v'):
+   check_float_math(mn,op)
   else:
    arithmetic=('mov','movs','movw','movt','add','adds','addw','sub','subs','subw','cmp','cmn','tst','and','ands','orr','orrs','eor','eors','bic','bics','lsl','lsls','lsr','lsrs','asr','asrs','rsb','rsbs','uxtb','uxth','nop')
    root=base
@@ -132,7 +207,8 @@ def audit(name,ins,entry,allowed):
   for target in successors:pending.append((target,new))
  # Only trailing unreachable NOP alignment is allowed; hidden code rejects.
  for pc,(_,mn,op) in ins.items():
-  if pc not in states and mn!='nop' and pc not in literals:raise ValueError('Unreachable unreviewed app code')
+  if pc not in states and mn!='nop' and pc not in literals and pc not in literal_pairs:
+   raise ValueError('Unreachable unreviewed app code')
  return calls,maximum
 
 def verify_sfi(elf,path,branch_target):

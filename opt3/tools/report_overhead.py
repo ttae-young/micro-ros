@@ -1,4 +1,4 @@
-"""Generate per-phase CSV tables and an offline stacked overhead chart."""
+"""Generate per-phase CSV tables and an offline grouped timing charts."""
 
 import argparse
 import csv
@@ -38,16 +38,7 @@ PHASE_LABELS = {
     "ros_allocator_callbacks": "ROS 설정 중 할당자 콜백",
     "agent_ping_wait": "Agent 응답 대기",
 }
-COLORS = (
-    "#4477aa", "#cc6677", "#228833", "#dc991c", "#aa3377", "#2296a2",
-    "#8876b0", "#9a6437", "#d17b5d", "#546571", "#6e8c3b", "#d6ad31",
-    "#2371a0", "#999933", "#ae6081", "#5c7973",
-)
-APP_PHASES = {
-    "publisher_app", "subscriber_app", "gate_bookkeeping", "mpu_svc_entry",
-    "mpu_svc_exit", "mpu_fault_handler", "direct_read_bookkeeping",
-    "sfi_direct_read", "worker_dispatch",
-}
+MAJOR_PHASES = ("total", "publish_rcl_xrce", "subscriber_spin_rcl_xrce", "uart_tx_driver")
 
 
 @dataclass
@@ -239,82 +230,46 @@ def write_csv(path, rows):
             })
 
 
-def stacked_chart(sections, app_only=False):
-    # Every bar uses the same signed scale. Negative and positive segments stack
-    # independently, so large cancellation does not disguise either side.
-    bars = []
-    all_phases = dict.fromkeys(
-        row["phase"] for _, rows in sections for row in rows if row["phase"] != "total"
-    )
-    colors = {phase: COLORS[index % len(COLORS)] for index, phase in enumerate(all_phases)}
-    phases = [phase for phase in all_phases if not app_only or phase in APP_PHASES]
-    axis_title = "앱·보호·디스패치 구간의 Baseline 합계 대비 증감율" if app_only else (
-        "Baseline 전체 시간 대비 구간별 증감율"
-    )
-    chart_id = "app-chart" if app_only else "e2e-chart"
-    for run, rows in sections:
-        phases_in_run = [row for row in rows if row["phase"] in phases]
-        denominator = sum(row["baseline_total_cycles"] for row in phases_in_run)
-        if not denominator:
-            continue
-        for mode, name in zip(("mpu", "sfi"), MODE_NAMES[1:]):
-            bars.append((f"{run.label} · {name}", [
-                (row["phase"], float(cycle_percent(
-                    row[f"{mode}_total_cycles"] - row["baseline_total_cycles"], denominator
-                )))
-                for row in phases_in_run
-            ]))
+def grouped_chart(rows, title, unit, divisor):
+    modes = (("baseline", "Baseline", "#179ED2"), ("mpu", "MPU", "#F2C924"))
+    values = [[float(row[f"{mode}_mean_us"]) / divisor for mode, _, _ in modes] for row in rows]
+    maximum = max(max(pair) for pair in values)
+    step = 10 ** math.floor(math.log10(maximum / 4)) if maximum else 1
+    step = next(step * n for n in (1, 2, 5, 10) if step * n >= maximum / 4)
+    top = max(step, math.ceil(maximum / step) * step)
+    x, width = 290, 575
+    bottom = 12 + 46 * len(rows)
+    svg = [f'<svg viewBox="0 0 1030 {bottom + 54}" role="img" aria-label="{escape(title)}">']
+    for index in range(round(top / step) + 1):
+        tick = index * step
+        tx = x + width * tick / top
+        svg.append(f'<path d="M{tx:.2f} 10V{bottom}" stroke="#dae0e6"/>'
+                   f'<text x="{tx:.2f}" y="{bottom + 19}" text-anchor="middle">{tick:g}</text>')
+    for index, (row, pair) in enumerate(zip(rows, values, strict=True)):
+        y = 15 + 46 * index
+        label = "전체 시간" if row["phase"] == "total" else phase_name(row["phase"])
+        svg.append(f'<text x="{x - 12}" y="{y + 18}" text-anchor="end">{escape(label)}</text>')
+        for j, (value, (_, name, color)) in enumerate(zip(pair, modes, strict=True)):
+            dy = y + 16 * j
+            length = width * value / top
+            svg.append(f'<rect x="{x}" y="{dy}" width="{length:.3f}" height="11" fill="{color}">'
+                       f'<title>{name} · {value:,.3f} {unit}</title></rect>'
+                       f'<text x="{x + length + 6:.2f}" y="{dy + 10}">{value:,.3f}</text>')
+    svg.append(f'<text x="{x + width / 2}" y="{bottom + 42}" text-anchor="middle">평균 시간 ({unit})</text></svg>')
+    return f"<h3>{escape(title)}</h3>" + "".join(svg)
 
-    if not bars:
-        return "<p>Baseline 기준 시간이 0인 구간은 배율을 계산할 수 없습니다.</p>"
-    left = min(sum(min(0, value) for _, value in bar) for _, bar in bars)
-    right = max(sum(max(0, value) for _, value in bar) for _, bar in bars)
-    if left == right:
-        return "<p>모든 측정 구간의 시간이 Baseline과 같았습니다.</p>"
-    step = 10 ** math.floor(math.log10((right - left) / 5))
-    if (right - left) / step > 8:
-        step *= 2 if (right - left) / step <= 16 else 5
-    left_tick = math.floor(left / step)
-    right_tick = math.ceil(right / step)
-    left, right = left_tick * step, right_tick * step
-    plot_x, plot_width = 370, 665
-    scale = plot_width / (right - left)
-    plot_height = 37 * len(bars)
-    svg = [
-        f'<svg viewBox="0 0 1080 {plot_height + 65}" role="img" aria-labelledby="{chart_id}">',
-        f'<title id="{chart_id}">{axis_title}</title>',
-    ]
-    for tick in range(left_tick, right_tick + 1):
-        value = tick * step
-        x = plot_x + (value - left) * scale
-        color = "#48596b" if tick == 0 else "#dae0e6"
-        svg.append(f'<path d="M{x:.2f} 10v{plot_height}" stroke="{color}"/>')
-        svg.append(f'<text x="{x:.2f}" y="{plot_height + 34}" text-anchor="middle">{value:g}%</text>')
-    for index, (label, bar) in enumerate(bars):
-        y = 17 + 37 * index
-        svg.append(f'<text x="{plot_x - 12}" y="{y + 15}" text-anchor="end">{escape(label)}</text>')
-        positive, negative = 0.0, 0.0
-        for phase, value in bar:
-            if value == 0:
-                continue
-            start = positive if value > 0 else negative + value
-            if value > 0:
-                positive += value
-            else:
-                negative += value
-            x = plot_x + (start - left) * scale
-            width = abs(value) * scale
-            description = escape(f"{label} · {phase_name(phase)} · {value:+.6f}%")
-            svg.append(
-                f'<rect x="{x:.4f}" y="{y}" width="{width:.4f}" height="20" fill="{colors[phase]}">'
-                f'<title>{description}</title></rect>'
-            )
-    svg.append("</svg>")
-    legend = "".join(
-        f'<li><span style="background:{colors[phase]}"></span>{escape(phase_name(phase))}</li>'
-        for phase in phases
+
+def charts_for_run(run, rows, active):
+    major = [row for row in rows if row["phase"] in MAJOR_PHASES]
+    major.sort(key=lambda row: MAJOR_PHASES.index(row["phase"]))
+    detail = [row for row in rows if row["phase"] not in MAJOR_PHASES and
+              (row["baseline_total_cycles"] or row["mpu_total_cycles"])]
+    return (
+        f'<details{" open" if active else ""}><summary>{run.payload} B · {run.rounds}회 평균</summary>'
+        + grouped_chart(major, "전체 시간과 주요 통신 구간", "ms/회", 1000)
+        + (grouped_chart(detail, "나머지 구간 확대", "µs/회", 1) if detail else "")
+        + "</details>"
     )
-    return "".join(svg) + f'<ul class="legend">{legend}</ul>'
 
 
 def measurement_table(rows):
@@ -374,6 +329,8 @@ def startup_table(run):
 
 
 def write_html(path, sections, startup_present, sampled_present):
+    charts = "".join(charts_for_run(run, rows, index == 0)
+                     for index, (run, rows) in enumerate(sections))
     tables = "".join(
         f"<details open><summary>{escape(run.label)} · {run.rounds}회</summary>"
         f"{largest_increases(rows)}{measurement_table(rows)}{startup_table(run)}</details>"
@@ -410,18 +367,10 @@ thead,.total{{background:#e9eff6;font-weight:650}}
 <main>
 <h1>micro-ROS FreeRTOS 구간별 오버헤드</h1>
 <p><a href="profile.csv">구간별 측정 CSV 다운로드</a></p>
-<section>
-<h2>Baseline 전체 시간 대비 구간별 증감</h2>
-<p>각 색의 길이는 같은 구간의 Baseline 대비 시간 차이를 Baseline 전체 시간으로
-나눈 값입니다. 음수는 관측 시간이 줄어든 구간입니다. 구간별 증감을 더하면
-전체 시간의 Baseline 대비 증감과 일치합니다.</p>
-{stacked_chart(sections)}
-</section>
-<section>
-<h2>앱·보호·디스패치 구간 확대</h2>
-<p>이 그래프의 100%는 표시된 구간들의 Baseline 시간 합계입니다.</p>
-{stacked_chart(sections, app_only=True)}
-</section>
+<p>막대는 Baseline과 MPU의 구간별 평균 시간입니다. 전체 시간에는 확대 그래프의 구간도 포함됩니다.</p>
+<ul class="legend"><li><span style="background:#179ED2"></span>Baseline</li>
+<li><span style="background:#F2C924"></span>MPU</li></ul>
+{charts}
 <h2>구간별 측정 시간</h2>
 <p>양의 증가 비중은 시간이 늘어난 구간들의 차이 합계를 기준으로 계산합니다.
 발행·구독 처리 시간에는 해당 호출이 대기한 시간이 들어 있습니다.

@@ -1,7 +1,7 @@
 /* Adapted from Linorobot2 Humble (077cfee58d6f7b9fd376857b104158c1b3b696e3).
  * Copyright (c) 2021 Juan Miguel Jimeno. SPDX-License-Identifier: Apache-2.0
  * Changes: C port of the two-wheel path, deterministic encoder input,
- * no motor output, and one Odometry response per Twist command.
+ * no motor output, and one sized benchmark response per Twist command.
  */
 #include "main.h"
 #define MPU_WRAPPERS_INCLUDED_FROM_API_FILE
@@ -12,39 +12,54 @@
 #include "bench_profile.h"
 #include "benchmark_config.h"
 #include "freertos_mpu_demo.h"
-#include <geometry_msgs/msg/twist.h>
-#include <nav_msgs/msg/odometry.h>
+#include <std_msgs/msg/u_int8_multi_array.h>
 #include <rclc/executor.h>
 #include <rclc/rclc.h>
 #include <rmw_microros/rmw_microros.h>
 #include <uxr/client/transport.h>
 #include "lowfat_malloc.h"
 #include <math.h>
-
-#if BENCH_MODE != 1 && BENCH_MODE != 2
-#error "Linorobot2 requires Baseline (1) or MPU (2)."
+#include <string.h>
+#include "linorobot_control.h"
+#if BENCH_SFI_ENABLED
+#include "linorobot_sfi.h"
 #endif
 #if !BENCH_PROFILE
 #error "Linorobot2 timings require BENCH_PROFILE=1."
 #endif
+#if BENCH_PAYLOAD_BYTES != 64 && BENCH_PAYLOAD_BYTES != 96 && BENCH_PAYLOAD_BYTES != 128 && \
+    BENCH_PAYLOAD_BYTES != 256 && BENCH_PAYLOAD_BYTES != 512 && BENCH_PAYLOAD_BYTES != 1024 && \
+    BENCH_PAYLOAD_BYTES != 2048 && BENCH_PAYLOAD_BYTES != 4096
+#error "Linorobot2 supports 64, 96, 128, 256, 512, 1024, 2048 or 4096 payload bytes."
+#endif
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "Linorobot2 benchmark wire values are little-endian."
+#endif
 
 enum { WARMUP = 10, SAMPLES = 100, TOTAL_ROUNDS = WARMUP + SAMPLES };
-enum { RECEIVE_RCL, RECEIVE_READ, RECEIVE_WRITE, RECEIVE_ALLOC, VALIDATE, COPY_INPUT,
-       CONTROL_DISPATCH, SVC_ENTRY, SVC_EXIT, KINEMATICS, PID, ODOMETRY, PACK, PUBLISH_RCL,
+enum { RECEIVE_RCL, RECEIVE_READ, RECEIVE_WRITE, RECEIVE_ALLOC, UNPACK, VALIDATE, COPY_INPUT,
+       CONTROL_DISPATCH, SVC_ENTRY, SVC_EXIT, KINEMATICS, PID, ODOMETRY, PACK, PAD, PUBLISH_RCL,
        PUBLISH_READ, PUBLISH_WRITE, PUBLISH_ALLOC, BOARD_TOTAL, PHASES };
 static const char *const phase_names[PHASES] = {
     "receive_executor_other", "receive_uart_read", "receive_uart_write", "receive_allocator",
-    "command_validation", "dispatch_input_copy", "control_dispatch_and_gates", "mpu_svc_entry",
-    "mpu_svc_exit", "kinematics", "wheel_pid", "odometry", "pack_odometry", "publish_rcl_other",
-    "publish_uart_read", "publish_uart_write", "publish_allocator", "board_total"
+    "unpack_command_payload", "command_validation", "dispatch_input_copy",
+    "control_dispatch_and_gates", "mpu_svc_entry", "mpu_svc_exit", "kinematics", "wheel_pid",
+    "odometry", "pack_odometry", "pad_odometry_payload", "publish_rcl_other", "publish_uart_read",
+    "publish_uart_write", "publish_allocator", "board_total"
 };
-#include "linorobot_control.h"
+
+enum { ROUND_BYTES = 4, VALUE_BYTES = 8, COMMAND_BYTES = ROUND_BYTES + 2 * VALUE_BYTES,
+       RESPONSE_BYTES = ROUND_BYTES + 5 * VALUE_BYTES, ROS_SEQUENCE_BYTES = 12 };
+_Static_assert(sizeof(uint32_t) == ROUND_BYTES && sizeof(double) == VALUE_BYTES,
+    "Linorobot2 uses uint32 and binary64 values on the wire");
+_Static_assert(sizeof(linorobot_control_t) <= LOWFAT_BENCH_SLOT_BYTES,
+    "Control state must fit one isolated LowFat slot");
 
 static rcl_publisher_t publisher;
-static geometry_msgs__msg__Twist command;
-static nav_msgs__msg__Odometry odom;
-static char odom_frame[] = "odom";
-static char body_frame[] = "base_footprint";
+static uint8_t rx_payload[BENCH_MAX_PAYLOAD_BYTES];
+static uint8_t tx_payload[BENCH_MAX_PAYLOAD_BYTES];
+static std_msgs__msg__UInt8MultiArray command;
+static std_msgs__msg__UInt8MultiArray odom;
 static uint32_t rounds, phase[PHASES], timer_pair_cycles;
 static uint64_t totals[PHASES];
 static uint32_t read_cycles, write_cycles, allocator_cycles, read_calls, write_calls;
@@ -60,6 +75,7 @@ static linorobot_control_t *control;
 static uint32_t segment_start, segment_svc_start, next_stage;
 
 extern UART_HandleTypeDef hlpuart1;
+extern const uint32_t bench_policy_mode;
 bool cubemx_transport_open(struct uxrCustomTransport *);
 bool cubemx_transport_close(struct uxrCustomTransport *);
 size_t cubemx_transport_write(struct uxrCustomTransport *, const uint8_t *, size_t, uint8_t *);
@@ -107,6 +123,36 @@ static void check(const char *stage, rcl_ret_t status)
     if (status != RCL_RET_OK) fail(stage, status);
 }
 
+#if BENCH_MPU_ENABLED
+static bool matches_worker_region(uint32_t rbar, uint32_t rlar, const void *address, size_t length)
+{
+    const uintptr_t base = (uintptr_t)address;
+    /* ARMv8-M dynamic normal-memory regions are unprivileged RW and XN. */
+    return (rbar & MPU_RBAR_BASE_Msk) == base &&
+        (rbar & MPU_RBAR_AP_Msk) == (1U << MPU_RBAR_AP_Pos) &&
+        (rbar & MPU_RBAR_XN_Msk) != 0U &&
+        (rlar & MPU_RLAR_EN_Msk) != 0U &&
+        ((rlar & MPU_RLAR_LIMIT_Msk) | 31U) == base + length - 1U;
+}
+
+static void require_worker_regions(void)
+{
+    const xMPU_SETTINGS *settings = xTaskGetMPUSettings(worker);
+    if ((MPU->CTRL & MPU_CTRL_ENABLE_Msk) == 0U ||
+        !matches_worker_region(settings->xRegionsSettings[0].ulRBAR,
+            settings->xRegionsSettings[0].ulRLAR, worker_stack, sizeof worker_stack) ||
+        !matches_worker_region(settings->xRegionsSettings[1].ulRBAR,
+            settings->xRegionsSettings[1].ulRLAR, control, LOWFAT_BENCH_SLOT_BYTES))
+        fail("worker MPU stack or object region", 0);
+    for (unsigned region = 2; region < sizeof settings->xRegionsSettings / sizeof settings->xRegionsSettings[0]; ++region) {
+        if ((settings->xRegionsSettings[region].ulRLAR & MPU_RLAR_EN_Msk) != 0U)
+            fail("extra worker MPU region", (int)region);
+    }
+    SEGGER_RTT_printf(0, "[LINOROBOT MPU] tune_stage=%u trim_mask=%u stack_bytes=%u lowfat_bytes=%u PASS\n",
+        BENCH_TUNE_STAGE, BENCH_TRIM_MASK, (unsigned)sizeof worker_stack, LOWFAT_BENCH_SLOT_BYTES);
+}
+#endif
+
 static void split_calls(unsigned other, uint32_t elapsed)
 {
     uint64_t children = (uint64_t)read_cycles + write_cycles + allocator_cycles;
@@ -148,7 +194,7 @@ uint32_t app_gate_impl(uint32_t op)
     return 0;
 }
 
-static void on_twist(const void *input)
+static void on_command(const void *input)
 {
     if (input != &command || received) fail("receive callback", 0);
     received = true;
@@ -156,8 +202,9 @@ static void on_twist(const void *input)
 
 static void print_result(bool valid, bench_allocator_stats_t before, bench_allocator_stats_t after)
 {
-    SEGGER_RTT_printf(0, "[LINOROBOT PROFILE] version=1 mode=%u hz=%lu samples=%u timer_pair_cycles=%lu\n",
-        BENCH_MODE, (unsigned long)SystemCoreClock, SAMPLES, (unsigned long)timer_pair_cycles);
+    SEGGER_RTT_printf(0, "[LINOROBOT PROFILE] version=1 mode=%u hz=%lu samples=%u timer_pair_cycles=%lu payload_bytes=%u\n",
+        BENCH_MODE, (unsigned long)SystemCoreClock, SAMPLES, (unsigned long)timer_pair_cycles,
+        BENCH_PAYLOAD_BYTES);
     for (unsigned i = 0; i < PHASES; ++i) {
         /* RTT's small printf has no 64-bit integer formatting. */
         char count[21];
@@ -179,6 +226,9 @@ static void print_result(bool valid, bench_allocator_stats_t before, bench_alloc
     SEGGER_RTT_printf(0, "[LINOROBOT TRANSPORT CALLS] receive_read=%lu receive_write=%lu publish_read=%lu publish_write=%lu\n",
         (unsigned long)receive_read_calls, (unsigned long)receive_write_calls,
         (unsigned long)publish_read_calls, (unsigned long)publish_write_calls);
+#if BENCH_SFI_ENABLED
+    SEGGER_RTT_printf(0, "[LINOROBOT SFI] checked_private_accesses=%lu\n", (unsigned long)linorobot_sfi_checks());
+#endif
     SEGGER_RTT_printf(0, "[BENCH DONE] workload=linorobot2 mode=%u valid=%s\n",
         BENCH_MODE, valid ? "YES" : "NO");
 }
@@ -187,17 +237,31 @@ static void handle_command(uint32_t spin_start, uint32_t spin_end)
 {
     bool measured = rounds >= WARMUP;
     uint32_t start = cycles();
-    if (!isfinite(command.linear.x) || !isfinite(command.angular.z) ||
-        fabs(command.linear.x) > 2.0 || fabs(command.angular.z) > 10.0) {
-        fail("invalid Twist", 0);
+    if (command.layout.dim.size != 0 || command.layout.data_offset != 0 ||
+        command.data.size != BENCH_PAYLOAD_BYTES || command.data.data != rx_payload)
+        fail("command payload layout", 0);
+    uint32_t round;
+    memcpy(&round, rx_payload, ROUND_BYTES);
+    if (round != rounds + 1U) fail("command payload sequence", (int)round);
+    for (unsigned i = COMMAND_BYTES; i < BENCH_PAYLOAD_BYTES; ++i) {
+        if (rx_payload[i] != (uint8_t)(round + i)) fail("command payload padding", (int)i);
     }
+    double forward, turn;
+    memcpy(&forward, rx_payload + ROUND_BYTES, VALUE_BYTES);
+    memcpy(&turn, rx_payload + ROUND_BYTES + VALUE_BYTES, VALUE_BYTES);
     uint32_t end = cycles();
-    phase[VALIDATE] = end - start;
+    phase[UNPACK] = end - start;
     phase[RECEIVE_RCL] += start - spin_end;
     start = end;
-    uint32_t round = ++rounds;
-    control->command_forward = (float)command.linear.x;
-    control->command_turn = (float)command.angular.z;
+    if (!isfinite(forward) || !isfinite(turn) || fabs(forward) > 2.0 || fabs(turn) > 10.0) {
+        fail("invalid Twist", 0);
+    }
+    end = cycles();
+    phase[VALIDATE] = end - start;
+    start = end;
+    rounds = round;
+    control->command_forward = (float)forward;
+    control->command_turn = (float)turn;
     control->round = round;
     end = cycles();
     phase[COPY_INPUT] = end - start;
@@ -214,23 +278,25 @@ static void handle_command(uint32_t spin_start, uint32_t spin_end)
     if (app_cycles > end - start) fail("control span overlap", 0);
     phase[CONTROL_DISPATCH] = end - start - app_cycles;
     start = end;
-    odom.pose.pose.position.x = control->x;
-    odom.pose.pose.position.y = control->y;
-    odom.pose.pose.orientation.z = control->orientation_z;
-    odom.pose.pose.orientation.w = control->orientation_w;
-    odom.twist.twist.linear.x = control->velocity;
-    odom.twist.twist.angular.z = control->yaw_rate;
-    odom.header.stamp.sec = (int32_t)(round / 50U);
-    odom.header.stamp.nanosec = (round % 50U) * 20000000U;
+    const double output[] = {control->x, control->y, control->heading,
+        control->velocity, control->yaw_rate};
+    memcpy(tx_payload, &round, ROUND_BYTES);
+    memcpy(tx_payload + ROUND_BYTES, output, sizeof output);
+    end = cycles();
+    phase[PACK] = end - start;
+    start = end;
+    for (unsigned i = RESPONSE_BYTES; i < BENCH_PAYLOAD_BYTES; ++i) {
+        tx_payload[i] = (uint8_t)(round + i);
+    }
     read_cycles = write_cycles = allocator_cycles = read_calls = write_calls = 0;
     measuring_middleware = measured;
     end = cycles();
-    phase[PACK] = end - start;
+    phase[PAD] = end - start;
     start = end;
     rcl_ret_t status = rcl_publish(&publisher, &odom, NULL);
     end = cycles();
     measuring_middleware = false;
-    check("publish Odometry", status);
+    check("publish Odometry payload", status);
     if (round == WARMUP) warmup_alloc = bench_allocator_stats();
 
     if (measured) {
@@ -244,9 +310,12 @@ static void handle_command(uint32_t spin_start, uint32_t spin_end)
         for (unsigned i = 0; i < PHASES; ++i) totals[i] += phase[i];
         if (round == TOTAL_ROUNDS) {
             bench_allocator_stats_t after = bench_allocator_stats();
-            print_result(bench_uart_dropped_bytes() == 0 && after.failures == warmup_alloc.failures &&
-                         after.invalid_frees == warmup_alloc.invalid_frees,
-                         warmup_alloc, after);
+            bool valid = bench_uart_dropped_bytes() == 0 && after.failures == warmup_alloc.failures &&
+                after.invalid_frees == warmup_alloc.invalid_frees;
+#if BENCH_SFI_ENABLED
+            valid = valid && linorobot_sfi_checks() != 0U;
+#endif
+            print_result(valid, warmup_alloc, after);
         }
     }
 }
@@ -260,9 +329,15 @@ static void linorobot_task(void *arg)
     uint32_t init_cycles = cycles() - start;
     start = cycles();
     control = lowfat_calloc(1, LOWFAT_BENCH_SLOT_BYTES);
-    if (!control || ((uintptr_t)control % 32U) != 0U) fail("control region", 0);
+    if (!control || ((uintptr_t)control % 32U) != 0U || lowfat_base(control) != control ||
+        lowfat_requested_size(control) != LOWFAT_BENCH_SLOT_BYTES ||
+        !lowfat_check_access(control, sizeof *control))
+        fail("control region", 0);
     uint32_t allocation_cycles = cycles() - start;
     start = cycles();
+#if BENCH_SFI_ENABLED
+    if (!linorobot_sfi_register(control, &worker_tcb)) fail("SFI policy", 0);
+#endif
 #if BENCH_MPU_ENABLED
     const TaskParameters_t parameters = {
         .pvTaskCode = linorobot_worker, .pcName = "LinoControl",
@@ -278,6 +353,9 @@ static void linorobot_task(void *arg)
     if (!worker) fail("control task", 0);
 #endif
     uint32_t task_cycles = cycles() - start;
+#if BENCH_MPU_ENABLED
+    require_worker_regions();
+#endif
     rmw_ret_t transport_status = rmw_uros_set_custom_transport(true, &hlpuart1, cubemx_transport_open,
         cubemx_transport_close, cubemx_transport_write, cubemx_transport_read);
     if (transport_status != RMW_RET_OK) fail("UART transport", transport_status);
@@ -297,26 +375,29 @@ static void linorobot_task(void *arg)
     rcl_subscription_t subscription = rcl_get_zero_initialized_subscription();
     rclc_executor_t executor = rclc_executor_get_zero_initialized_executor();
     publisher = rcl_get_zero_initialized_publisher();
-    odom.header.frame_id = (rosidl_runtime_c__String){odom_frame, sizeof odom_frame - 1U, sizeof odom_frame};
-    odom.child_frame_id = (rosidl_runtime_c__String){body_frame, sizeof body_frame - 1U, sizeof body_frame};
-    odom.pose.covariance[0] = odom.pose.covariance[7] = odom.pose.covariance[35] = 0.001;
-    odom.twist.covariance[0] = odom.twist.covariance[7] = odom.twist.covariance[35] = 0.0001;
+    command.data = (rosidl_runtime_c__uint8__Sequence){rx_payload, 0, sizeof rx_payload};
+    odom.data = (rosidl_runtime_c__uint8__Sequence){tx_payload, BENCH_PAYLOAD_BYTES, sizeof tx_payload};
 
     check("support", rclc_support_init(&support, 0, NULL, &allocator));
     check("node", rclc_node_init_default(&node, "linorobot2_bench", "", &support));
     check("publisher", rclc_publisher_init_default(&publisher, &node,
-        ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs, msg, Odometry), "/linorobot2_bench/odom"));
+        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8MultiArray), "/linorobot2_bench/odom_payload"));
+    if (rmw_uros_set_publisher_session_timeout(rcl_publisher_get_rmw_handle(&publisher),
+            BENCH_PUBLISH_TIMEOUT_MS) != RMW_RET_OK)
+        fail("publisher session timeout", 0);
     check("subscription", rclc_subscription_init_default(&subscription, &node,
-        ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist), "/linorobot2_bench/cmd_vel"));
+        ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, UInt8MultiArray), "/linorobot2_bench/cmd_payload"));
     check("executor", rclc_executor_init(&executor, &support.context, 1, &allocator));
     check("add subscription", rclc_executor_add_subscription(&executor, &subscription,
-        &command, on_twist, ON_NEW_DATA));
+        &command, on_command, ON_NEW_DATA));
     uint32_t ros_setup = cycles() - start;
     SEGGER_RTT_printf(0, "[LINOROBOT BOOT] hz=%lu lowfat_init=%lu control_allocation=%lu control_task_create=%lu ros_setup=%lu\n",
         (unsigned long)SystemCoreClock, (unsigned long)init_cycles, (unsigned long)allocation_cycles,
         (unsigned long)task_cycles, (unsigned long)ros_setup);
-    SEGGER_RTT_printf(0, "[LINOROBOT READY] mode=%u LowFat=1 MPU=%u warmup=%u samples=%u\n",
-        BENCH_MODE, BENCH_MPU_ENABLED, WARMUP, SAMPLES);
+    SEGGER_RTT_printf(0, "[LINOROBOT WIRE] type=UInt8MultiArray payload_bytes=%u cdr_bytes=%u publish_timeout_ms=%u\n",
+        BENCH_PAYLOAD_BYTES, BENCH_PAYLOAD_BYTES + ROS_SEQUENCE_BYTES, BENCH_PUBLISH_TIMEOUT_MS);
+    SEGGER_RTT_printf(0, "[LINOROBOT READY] mode=%u LowFat=1 MPU=%u warmup=%u samples=%u payload_bytes=%u\n",
+        BENCH_MODE, BENCH_MPU_ENABLED, WARMUP, SAMPLES, BENCH_PAYLOAD_BYTES);
 
     for (;;) {
         read_cycles = write_cycles = allocator_cycles = read_calls = write_calls = 0;
@@ -341,6 +422,7 @@ void MPU_Demo_Start(void)
 {
     SEGGER_RTT_Init();
     SEGGER_RTT_SetFlagsUpBuffer(0, SEGGER_RTT_MODE_BLOCK_IF_FIFO_FULL);
+    if (bench_policy_mode != BENCH_MODE) fail("linked worker mode", 0);
 #if !BENCH_MPU_ENABLED
     __DMB();
     MPU->CTRL = 0U;

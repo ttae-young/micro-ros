@@ -32,7 +32,11 @@ extern int clock_gettime(int clock_id, struct timespec *tp);
 
 
 
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+#define WORKER_STACK_WORDS 512U
+#else
 #define WORKER_STACK_WORDS 1024U
+#endif
 #define MICROROS_STACK_WORDS 3072U
 typedef struct { uint64_t sum; uint32_t n, min, max; } statistics_t;
 extern UART_HandleTypeDef hlpuart1;
@@ -47,6 +51,11 @@ void *microros_zero_allocate(size_t, size_t, void *);
 
 _Static_assert(BENCH_OBJECT_BYTES == LOWFAT_BENCH_SLOT_BYTES, "LowFat class must match app region");
 _Static_assert(BENCH_SUBSCRIBERS + 1U <= LOWFAT_BENCH_SLOT_COUNT, "one slot per app task");
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+_Static_assert(RMW_UXRCE_MAX_TRANSPORT_MTU == 3136U &&
+    RMW_UXRCE_STREAM_HISTORY_INPUT == 4 && RMW_UXRCE_STREAM_HISTORY_OUTPUT == 4 &&
+    RMW_UXRCE_MAX_HISTORY == 4, "Use the 9216-byte transport library and matching headers");
+#endif
 uint32_t bench_uart_dropped_bytes(void);
 uint32_t bench_uart_rx_errors(void);
 static statistics_t g_bounds_stats, g_iteration_stats;
@@ -819,6 +828,9 @@ static void micro_ros_task(void *argument)
     uint32_t bounds_ticks = bench_profile_clock() - bounds_start;
 #endif
     SEGGER_RTT_printf(0,"[LAYOUT] adjacent_slots=%u bytes_each=%u PASS\n", BENCH_SUBSCRIBERS + 1U, BENCH_OBJECT_BYTES);
+    SEGGER_RTT_printf(0,"[MEMORY] max_payload_bytes=%u lowfat_standard_pool_bytes=%u app_stack_bytes=%u syscall_stack_bytes=%u\n",
+        BENCH_MAX_PAYLOAD_BYTES, LOWFAT_STANDARD_POOL_BYTES, WORKER_STACK_WORDS * sizeof(StackType_t),
+        configSYSTEM_CALL_STACK_SIZE * sizeof(StackType_t));
     g_pub_wire.data.data = g_pub->payload;
     g_pub_wire.data.size = g_pub_wire.data.capacity = BENCH_PAYLOAD_WORDS;
     for (unsigned i=0; i<BENCH_SUBSCRIBERS; ++i) {

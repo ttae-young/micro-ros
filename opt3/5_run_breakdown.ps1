@@ -1,5 +1,5 @@
 param(
-    [ValidateSet(64,96,128,256,512,1024,2048,4096)]
+    [ValidateSet(64,96,128,256,512,1024,2048,4096,9216)]
     [int]$PayloadBytes = 64,
     [switch]$AllSizes
 )
@@ -8,7 +8,11 @@ $python = Join-Path $env:USERPROFILE 'pyocd-win/Scripts/python.exe'
 if (!(Test-Path -LiteralPath $python)) {
     throw 'The pyocd-win Python environment is missing.'
 }
-$sizes = if ($AllSizes) { 64,96,128,256,512,1024,2048,4096 } else { @($PayloadBytes) }
+$sizes = if ($AllSizes) {
+    if (Test-Path (Join-Path $PSScriptRoot 'firmware/payload9216_mode1.elf')) {
+        64,96,128,256,512,1024,2048,4096,9216
+    } else { 64,96,128,256,512,1024,2048,4096 }
+} else { @($PayloadBytes) }
 $logs = Join-Path $PSScriptRoot 'logs'
 $output = Join-Path $logs ('breakdown_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
 $reportArguments = @('--out-dir', $output)

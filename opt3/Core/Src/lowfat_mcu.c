@@ -30,13 +30,25 @@ static void lock(void) { BaseType_t ok = xSemaphoreTake(mutex, portMAX_DELAY); c
 static void unlock(void) { BaseType_t ok = xSemaphoreGive(mutex); configASSERT(ok == pdTRUE); }
 #endif
 
-#define MAX_SLOTS (LOWFAT_REGION_SIZE / LOWFAT_MIN_ALLOC_SIZE)
+#define MAX_SLOTS LOWFAT_MAX_REGION_SLOTS
 
 #ifdef LOWFAT_HOST_TEST
-_Alignas(4096) uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_REGIONS][LOWFAT_REGION_SIZE];
+#define LOWFAT_POOL_STORAGE _Alignas(4096)
 #else
-uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_REGIONS][LOWFAT_REGION_SIZE]
-    __attribute__((section(".lowfat_heap"), aligned(4096)));
+#define LOWFAT_POOL_STORAGE __attribute__((section(".lowfat_heap"), aligned(4096)))
+#endif
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+LOWFAT_POOL_STORAGE uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_POOL_BYTES];
+/* Region starts in KiB, followed by the end of the pool. */
+static const uint8_t region_offsets[] = {0,1,3,5,7,8,9,10,12,16,17,18,20,24};
+/* Constant-time size-class lookup for every KiB of the standard pool. */
+static const uint8_t region_by_kib[] = {
+    0,1,1,2,2,3,3,4,5,6,7,7,8,8,8,8,9,10,11,11,12,12,12,12
+};
+_Static_assert(sizeof(region_by_kib) * 1024U == LOWFAT_STANDARD_POOL_BYTES,
+    "lookup must cover the entire standard pool");
+#else
+LOWFAT_POOL_STORAGE uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_REGIONS][LOWFAT_REGION_SIZE];
 #endif
 _Alignas(32) static uint8_t LOWFAT_BENCH_HEAP[LOWFAT_BENCH_REGION_SIZE];
 static struct { size_t used; void *freelist; } regions[LOWFAT_NUM_REGIONS];
@@ -46,12 +58,22 @@ static uint16_t bench_requested[LOWFAT_BENCH_SLOT_COUNT];
 
 static uint8_t *region_base(size_t region)
 {
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+  return region == LOWFAT_STANDARD_REGIONS ? LOWFAT_BENCH_HEAP :
+      LOWFAT_HEAP + (size_t)region_offsets[region] * 1024U;
+#else
   return region == LOWFAT_STANDARD_REGIONS ? LOWFAT_BENCH_HEAP : LOWFAT_HEAP[region];
+#endif
 }
 
 static size_t region_capacity(size_t region)
 {
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+  return region == LOWFAT_STANDARD_REGIONS ? LOWFAT_BENCH_REGION_SIZE :
+      (size_t)(region_offsets[region + 1] - region_offsets[region]) * 1024U;
+#else
   return region == LOWFAT_STANDARD_REGIONS ? LOWFAT_BENCH_REGION_SIZE : LOWFAT_REGION_SIZE;
+#endif
 }
 
 static uint16_t *request_length(size_t region, size_t slot)
@@ -68,9 +90,12 @@ _Static_assert(LOWFAT_MIN_ALLOC_SIZE >= sizeof(void *), "free-list pointer must 
 bool lowfat_malloc_init(void)
 {
   if (initialized) return true; /* Never reset a live allocator. */
-  for (size_t i = 1; i <= LOWFAT_NUM_REGIONS; ++i)
+  for (size_t i = 1; i <= LOWFAT_NUM_REGIONS; ++i) {
     if (lowfat_sizes[i] < LOWFAT_MIN_ALLOC_SIZE || lowfat_sizes[i] % 16 ||
         lowfat_sizes[i] > region_capacity(i - 1U)) return false;
+    if (i <= LOWFAT_STANDARD_REGIONS && region_capacity(i - 1U) / lowfat_sizes[i] > MAX_SLOTS)
+        return false;
+  }
 #ifndef LOWFAT_HOST_TEST
   memset(LOWFAT_HEAP, 0, sizeof(LOWFAT_HEAP)); /* Explicit init of NOLOAD SRAM2. */
   mutex = xSemaphoreCreateMutexStatic(&mutex_storage);
@@ -106,11 +131,17 @@ static size_t slot_for(size_t offset, size_t region, size_t block)
 }
 LF_INLINE bool decode_pointer(const void *ptr, geometry_t *g)
 {
-  uintptr_t p = (uintptr_t)ptr, start = (uintptr_t)&LOWFAT_HEAP[0][0];
+  uintptr_t p = (uintptr_t)ptr, start = (uintptr_t)LOWFAT_HEAP;
   if (p >= start && p - start < sizeof(LOWFAT_HEAP)) {
     size_t delta = (size_t)(p - start);
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+    size_t kib = delta / 1024U;
+    g->region = region_by_kib[kib];
+    g->offset = delta - (size_t)region_offsets[g->region] * 1024U;
+#else
     g->region = delta / LOWFAT_REGION_SIZE;
     g->offset = delta % LOWFAT_REGION_SIZE;
+#endif
   } else {
     start = (uintptr_t)LOWFAT_BENCH_HEAP;
     if (p < start || p - start >= sizeof(LOWFAT_BENCH_HEAP)) return false;

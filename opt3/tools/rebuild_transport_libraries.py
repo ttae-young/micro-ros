@@ -86,8 +86,8 @@ def rebuild(toolchain, rmw_source_zip, xrce_source_zip):
         key = f"RMW_UXRCE_STREAM_HISTORY_{direction}"
         if not re.search(rf"^#define\s+{key}\s+4\b", rmw_config, re.M):
             raise ValueError("The bundled RMW header must specify history 4 in both directions")
-    if not re.search(r"^#define\s+UXR_CONFIG_CUSTOM_TRANSPORT_MTU\s+2048\b", xrce_config, re.M):
-        raise ValueError("The bundled XRCE header must specify a 2048-byte custom transport MTU")
+    if not re.search(r"^#define\s+UXR_CONFIG_CUSTOM_TRANSPORT_MTU\s+(2048|3136)\b", xrce_config, re.M):
+        raise ValueError("The XRCE header must specify the 2048- or 3136-byte custom transport MTU")
 
     archive_members = subprocess.check_output([ar, "t", archive], text=True).splitlines()
     members = [member for member in archive_members if member.startswith(PREFIX)]

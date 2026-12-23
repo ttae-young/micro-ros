@@ -1,5 +1,5 @@
 param(
-    [ValidateSet(4,64,80,96,128,256,512,1024,2048,4096)][int]$PayloadBytes=64,
+    [ValidateSet(4,64,80,96,128,256,512,1024,2048,4096,9216)][int]$PayloadBytes=64,
     [ValidateSet(0,1)][int]$CheckAll=1,
     [ValidateSet(0,1)][int]$DirectRead=1
 )

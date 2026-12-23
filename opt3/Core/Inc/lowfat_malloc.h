@@ -42,5 +42,9 @@ bool lowfat_is_ptr(const void *ptr);
 bool lowfat_is_heap_ptr(const void *ptr);
 bool lowfat_is_stack_ptr(const void *ptr);
 size_t lowfat_live_count(void) LF_SERVICE_API;
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+extern uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_POOL_BYTES];
+#else
 extern uint8_t LOWFAT_HEAP[LOWFAT_STANDARD_REGIONS][LOWFAT_REGION_SIZE];
+#endif
 #endif

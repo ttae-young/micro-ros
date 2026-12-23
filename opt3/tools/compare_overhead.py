@@ -32,7 +32,8 @@ def parse(path):
     revision=re.search(r'^\[FIX\] (.+)$',text,re.M)
     payload=re.search(r'^\[PAYLOAD\] (.+)$',text,re.M)
     payload_config=payload.group(1).strip() if payload else 'legacy-int32'
-    return runs[0][:2],config.groups()+(payload_config,)+(tune.group(1).strip(),trim.group(1).strip(),workload.group(1))+((revision.group(1).strip() if revision else 'original'),),rows
+    memory=re.search(r'^\[MEMORY\] (.+)$',text,re.M)
+    return runs[0][:2],config.groups()+(payload_config,)+(tune.group(1).strip(),trim.group(1).strip(),workload.group(1))+((revision.group(1).strip() if revision else 'original'),(memory.group(1).strip() if memory else 'original')),rows
 
 def compare(a,b):
     ar,ac,av=parse(a); br,bc,bv=parse(b)

@@ -5,6 +5,7 @@
 #include "main.h"
 #include "cmsis_os.h"
 #include "bench_profile.h"
+#include "benchmark_config.h"
 
 #include <unistd.h>
 #include <stdio.h>
@@ -15,12 +16,18 @@
 
 // --- micro-ROS Transports ---
 /* A publish can wait for an ACK while the Agent sends all four subscriptions. */
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+#define UART_RX_SRAM2_BYTES (40U * 1024U)
+#define UART_IT_BUFFER_SIZE UART_RX_SRAM2_BYTES
+static uint8_t rx_sram2[UART_RX_SRAM2_BYTES] __attribute__((section(".uart_rx_pool")));
+#else
 #define UART_RX_SRAM2_BYTES (12U * 1024U)
 #define UART_RX_SRAM1_BYTES (8U * 1024U)
 #define UART_IT_BUFFER_SIZE (UART_RX_SRAM2_BYTES + UART_RX_SRAM1_BYTES)
 
 static uint8_t rx_sram2[UART_RX_SRAM2_BYTES] __attribute__((section(".uart_rx_pool")));
 static uint8_t rx_sram1[UART_RX_SRAM1_BYTES];
+#endif
 static volatile uint32_t rx_dropped;
 static volatile uint32_t rx_errors;
 
@@ -31,7 +38,11 @@ static volatile size_t it_head = 0, it_tail = 0;
 
 static inline uint8_t *rx_byte(size_t index)
 {
+#if BENCH_MAX_PAYLOAD_BYTES == 9216U
+    return &rx_sram2[index];
+#else
     return index < UART_RX_SRAM2_BYTES ? &rx_sram2[index] : &rx_sram1[index - UART_RX_SRAM2_BYTES];
+#endif
 }
 
 static inline size_t rx_next(size_t index)

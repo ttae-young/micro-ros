@@ -61,14 +61,25 @@
 #if BENCH_VALIDATE_EACH_MESSAGE != 0
 #error "BENCH_VALIDATE_EACH_MESSAGE must be 0 in this revision"
 #endif
+/* The extended configuration reserves the same memory at every measured size. */
+#ifndef BENCH_MAX_PAYLOAD_BYTES
+#define BENCH_MAX_PAYLOAD_BYTES 4096U
+#endif
+#if BENCH_MAX_PAYLOAD_BYTES != 4096U && BENCH_MAX_PAYLOAD_BYTES != 9216U
+#error "Choose a maximum payload of 4096 or 9216 bytes"
+#endif
 /* Application data bytes, excluding ROS sequence metadata and transport framing. */
 #ifndef BENCH_PAYLOAD_BYTES
 #define BENCH_PAYLOAD_BYTES 64
 #endif
 #if BENCH_PAYLOAD_BYTES != 4 && BENCH_PAYLOAD_BYTES != 64 && BENCH_PAYLOAD_BYTES != 80 && BENCH_PAYLOAD_BYTES != 96 && \
     BENCH_PAYLOAD_BYTES != 128 && BENCH_PAYLOAD_BYTES != 256 && BENCH_PAYLOAD_BYTES != 512 && \
-    BENCH_PAYLOAD_BYTES != 1024 && BENCH_PAYLOAD_BYTES != 2048 && BENCH_PAYLOAD_BYTES != 4096
-#error "Choose 4, 64, 80, 96, 128, 256, 512, 1024, 2048 or 4096 payload bytes"
+    BENCH_PAYLOAD_BYTES != 1024 && BENCH_PAYLOAD_BYTES != 2048 && BENCH_PAYLOAD_BYTES != 4096 && \
+    BENCH_PAYLOAD_BYTES != 9216
+#error "Choose 4, 64, 80, 96, 128, 256, 512, 1024, 2048, 4096 or 9216 payload bytes"
+#endif
+#if BENCH_PAYLOAD_BYTES > BENCH_MAX_PAYLOAD_BYTES
+#error "Payload exceeds reserved memory; use the extended build for 9216 bytes"
 #endif
 #define BENCH_PAYLOAD_WORDS (BENCH_PAYLOAD_BYTES / 4U)
 #ifndef BENCH_CHECK_ALL_WORDS
@@ -77,7 +88,6 @@
 #if BENCH_CHECK_ALL_WORDS != 0 && BENCH_CHECK_ALL_WORDS != 1
 #error "Choose first-word (0) or full payload verification (1)"
 #endif
-#define BENCH_MAX_PAYLOAD_BYTES 4096U
 /* Fixed MPU-aligned slot holds the maximum payload plus app bookkeeping. */
 #define BENCH_OBJECT_BYTES (BENCH_MAX_PAYLOAD_BYTES + 32U)
 #define BENCH_ALLOC_BYTES 48U

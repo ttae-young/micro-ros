@@ -53,7 +53,14 @@ try {
     if (!$ready) { throw "Bridge startup timeout. Logs: $logBase" }
     Write-Host 'Starting link + Agent. Keep this window open. Ctrl+C stops this session.'
     & wsl.exe -d Ubuntu-22.04 --exec bash ($linuxHelper.Trim()) $BridgeHost
-    if ($LASTEXITCODE -ne 0) { throw "Agent/link exited. Bridge logs: $logBase" }
+    $agentExit = $LASTEXITCODE
+    $bridge.Refresh()
+    $bridgeError = Get-Content "$logBase.err.log" -Raw -ErrorAction SilentlyContinue
+    if ($bridge.HasExited -and $bridgeError) {
+        Write-Host $bridgeError
+        throw "COM7 bridge failed. Bridge logs: $logBase"
+    }
+    if ($agentExit -ne 0) { throw "Agent/link exited. Bridge logs: $logBase" }
 } finally {
     if ($null -ne $bridge) {
         $bridge.Refresh()

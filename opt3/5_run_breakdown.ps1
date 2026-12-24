@@ -1,7 +1,8 @@
 param(
     [ValidateSet(64,96,128,256,512,1024,2048,4096,9216)]
     [int]$PayloadBytes = 64,
-    [switch]$AllSizes
+    [switch]$AllSizes,
+    [switch]$RetryFailed
 )
 $ErrorActionPreference = 'Stop'
 $python = Join-Path $env:USERPROFILE 'pyocd-win/Scripts/python.exe'
@@ -31,7 +32,25 @@ $failed = @()
 
 foreach ($size in $sizes) {
     try {
-        & (Join-Path $PSScriptRoot '4_run_sweep.ps1') -PayloadBytes $size
+        if ($RetryFailed) {
+            $retryModes = @(foreach ($mode in 1,2,3) {
+                $log = Join-Path $logs "payload${size}_check1_attack1_mode${mode}_latest.log"
+                if (!(Test-Path -LiteralPath $log) -or
+                    !(Select-String -LiteralPath $log -Quiet -Pattern "^\[BENCH DONE\] mode=$mode subscribers=4 valid=YES") -or
+                    !(Select-String -LiteralPath $log -Quiet -Pattern "^\[PAYLOAD\] bytes=$size check_all=1 ")) {
+                    $mode
+                }
+            })
+            if ($retryModes.Count -gt 0) {
+                Write-Host "Retrying ${size}B modes: $($retryModes -join ', ')"
+                & (Join-Path $PSScriptRoot '4_run_sweep.ps1') -PayloadBytes $size -Mode $retryModes
+            }
+            if ($retryModes.Count -ne 3) {
+                & (Join-Path $PSScriptRoot '3_compare_three.ps1') -PayloadBytes $size -CheckAll 1 -DirectRead 1
+            }
+        } else {
+            & (Join-Path $PSScriptRoot '4_run_sweep.ps1') -PayloadBytes $size
+        }
         $runLogs = foreach ($mode in 1,2,3) {
             $name = "payload${size}_check1_attack1_mode${mode}_latest.log"
             $log = Join-Path $logs $name

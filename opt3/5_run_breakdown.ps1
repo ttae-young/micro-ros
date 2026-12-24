@@ -9,10 +9,21 @@ if (!(Test-Path -LiteralPath $python)) {
     throw 'The pyocd-win Python environment is missing.'
 }
 $sizes = if ($AllSizes) {
-    if (Test-Path (Join-Path $PSScriptRoot 'firmware/payload9216_mode1.elf')) {
+    $config = Join-Path $PSScriptRoot 'Core/Inc/benchmark_config.h'
+    if ((Select-String -LiteralPath $config -Pattern '^#define BENCH_MAX_PAYLOAD_BYTES\s+9216U?\s*$' -Quiet) -or
+        (Test-Path (Join-Path $PSScriptRoot 'firmware/payload9216_mode1.elf'))) {
         64,96,128,256,512,1024,2048,4096,9216
     } else { 64,96,128,256,512,1024,2048,4096 }
 } else { @($PayloadBytes) }
+$missing = @(foreach ($size in $sizes) {
+    foreach ($mode in 1,2,3) {
+        $name = "payload${size}_mode${mode}.elf"
+        if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot "firmware/$name"))) { $name }
+    }
+})
+if ($missing.Count -gt 0) {
+    throw "Missing firmware ($($missing.Count) files). Complete the build with --all-sizes, then reload latest_run.txt. Missing: $($missing -join ', ')"
+}
 $logs = Join-Path $PSScriptRoot 'logs'
 $output = Join-Path $logs ('breakdown_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
 $reportArguments = @('--out-dir', $output)
